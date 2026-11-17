@@ -82,6 +82,15 @@ set(SYNC_SOURCES
     ${ARTNET_SRC_ROOT}/sync/clocks/TimecodeFileClock.cpp
     ${CORE_SOURCES}
 )
+# FFmpeg 启用时 SyncClockFactory 会引用 VideoFileClock/AudioFileClock,
+# 必须把实现 (及其依赖 FFmpegDecoder) 一并编入, 否则链接缺符号
+if(FFMPEG_LIBRARIES)
+    list(APPEND SYNC_SOURCES
+        ${ARTNET_SRC_ROOT}/sync/clocks/VideoFileClock.cpp
+        ${ARTNET_SRC_ROOT}/sync/clocks/AudioFileClock.cpp
+        ${ARTNET_SRC_ROOT}/media/FFmpegDecoder.cpp
+    )
+endif()
 
 # 每个 test 用同一个函数注册, 减少重复代码
 # extraSources: 额外需要链接的 .cpp 文件 (相对路径或绝对路径)

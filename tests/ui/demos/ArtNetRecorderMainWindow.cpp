@@ -4,6 +4,7 @@
 #include "AudioWaveformView.h"
 #include <QDateTime>
 #include <QElapsedTimer>
+#include <QCloseEvent>
 #include <QHeaderView>
 #include <QFileDialog>
 #include <QGroupBox>
@@ -11,16 +12,22 @@
 #include <QNetworkDatagram>
 #include <QNetworkInterface>
 #include <QRandomGenerator>
+#include <QRegularExpression>
 #include <QScrollArea>
 #include <QStyle>
 #include <QSerialPort>
 #include <QSerialPortInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonArray>
 #include <QCoreApplication>
+#include <QDir>
+#include <QDate>
 #include "output/ArtNetSender.h"
 #include "output/Dmx512Sender.h"
+#include "core/Logger.h"
 #include "protocol/sources/NpuSource.h"
+#include "protocol/sources/MaNet2Source.h"
 #include <cstring>
 #include <algorithm>
 
@@ -712,14 +719,19 @@ ArtNetRecorderMainWindow::ArtNetRecorderMainWindow(QWidget *parent)
     connect(m_uiTimer, &QTimer::timeout, this, &ArtNetRecorderMainWindow::tickUpdate);
     m_uiTimer->start();
 
-    // 分组时间片调度器: 流组 5ms 精确片 (周期发送), 统计组 300ms (仅当前可见页)
-    m_schedStreamTimer = new QTimer(this);
-    m_schedStreamTimer->setTimerType(Qt::PreciseTimer);
-    connect(m_schedStreamTimer, &QTimer::timeout, this, &ArtNetRecorderMainWindow::onSchedStreamTick);
-    m_schedStreamTimer->start(5);
-    m_schedStatTimer = new QTimer(this);
-    connect(m_schedStatTimer, &QTimer::timeout, this, &ArtNetRecorderMainWindow::onSchedStatTick);
-    m_schedStatTimer->start(300);
+    // ---- 黑匣子日志: 所有 LOG_* 同步持久化到 exe 目录 logs/ui_日期.log ----
+    // (GUI 双击启动时 stdout 不可见, 排障取证全靠该文件; 按天分文件, 追加写)
+    {
+        const QString logDir = QCoreApplication::applicationDirPath() + "/logs";
+        QDir().mkpath(logDir);
+        const QString logPath = logDir + "/ui_" +
+            QDate::currentDate().toString("yyyy-MM-dd") + ".log";
+        Logger::instance().setLogFile(logPath);
+        LOG_INFO(QString("黑匣子日志文件: %1").arg(logPath));
+    }
+
+    // 测试页周期任务已回退为"每任务独立 QTimer, 始终运行" (见 addStreamTask/addStatTask):
+    // 分组时间片调度器曾按当前可见页门控执行, 导致切页后周期发送/统计停摆
 }
 
 ArtNetRecorderMainWindow::~ArtNetRecorderMainWindow() {
@@ -824,10 +836,6 @@ void ArtNetRecorderMainWindow::setupContent() {
     m_stack->addWidget(wrapScroll(buildPageFileMgr()));
     m_stack->addWidget(wrapScroll(buildPageSystem()));
 
-    // 切页暂停/恢复: 离开页的流任务置 Paused, 回页恢复 (须在导航定位前接好)
-    connect(m_stack, &QStackedWidget::currentChanged,
-            this, &ArtNetRecorderMainWindow::onSchedPageChanged);
-
     // === 导航项 ===
     QList<QPair<QString, int>> navItems = {
         {tr("📊  录制仪表盘"),  0},
@@ -871,6 +879,9 @@ void ArtNetRecorderMainWindow::setupContent() {
     connect(qApp, &QCoreApplication::aboutToQuit, this, &ArtNetRecorderMainWindow::saveUiConfig);
     loadUiConfig();
 
+    // 动作类开关 (启动桥接/开始发送) 一律不持久化、启动不自动执行:
+    // 避免一个错误配置每次启动重演, 程序启动后始终停在空闲态由用户确认后再启动
+
     setStatusNeutral(tr("就绪 — ArtNet Recorder SCADA"));
 }
 
@@ -901,6 +912,68 @@ void ArtNetRecorderMainWindow::saveUiConfig() {
     if (m_cmbMidiDevice)     o.insert("midiIn", m_cmbMidiDevice->currentText());
     if (m_cmbMidiOut)        o.insert("midiOut", m_cmbMidiOut->currentText());
     if (m_spinMidiChannel)   o.insert("midiChannel", m_spinMidiChannel->value());
+
+    // ---- Art-Net → DMX 桥接页 ----
+    {
+        QJsonObject b;
+        b.insert("listenIp",   m_brListenIp   ? m_brListenIp->text().trimmed() : QString("0.0.0.0"));
+        b.insert("listenPort", m_brListenPort ? m_brListenPort->value()        : 6454);
+        b.insert("feedOut",    m_brFeedOut    ? m_brFeedOut->isChecked()       : true);
+        b.insert("feedIn",     m_brFeedIn     ? m_brFeedIn->isChecked()        : true);
+        b.insert("logAllRx",   m_brLogAllRx   ? m_brLogAllRx->isChecked()      : false);
+        // autoStart (启动桥接勾选) 是动作开关, 不记入配置
+        QJsonArray rows;
+        for (const auto &row : m_brOuts) {
+            QJsonObject r;
+            r.insert("enabled", row.chkEnabled ? row.chkEnabled->isChecked() : false);
+            r.insert("port",    row.cmbPort    ? row.cmbPort->currentText()  : QString());
+            r.insert("start",   row.spinStart  ? row.spinStart->value()      : 0);
+            r.insert("span",    row.spinSpan   ? row.spinSpan->value()       : 1);
+            rows.append(r);
+        }
+        b.insert("rows", rows);
+        o.insert("bridge", b);
+    }
+
+    // ---- 网络测试页 (目标 IP/端口等全部输入项, 重启免再输) ----
+    auto saveNet = [](NetTestPage *p) {
+        QJsonObject o2;
+        if (!p) return o2;
+        o2.insert("targetIp",      p->editTargetIp      ? p->editTargetIp->text().trimmed() : QString());
+        o2.insert("targetPort",    p->spinTargetPort    ? p->spinTargetPort->value()        : 6454);
+        o2.insert("listenPort",    p->spinListenPort    ? p->spinListenPort->value()        : 6454);
+        o2.insert("universe",      p->spinUniverse      ? p->spinUniverse->value()          : 0);
+        o2.insert("universeCount", p->spinUniverseCount ? p->spinUniverseCount->value()     : 1);
+        o2.insert("priority",      p->spinPriority      ? p->spinPriority->value()          : 100);
+        o2.insert("frameRate",     p->spinFrameRate     ? p->spinFrameRate->value()         : 44);
+        o2.insert("mode",          p->cmbMode           ? p->cmbMode->currentIndex()        : 0);
+        o2.insert("channel",       p->spinChannel       ? p->spinChannel->value()           : 1);
+        o2.insert("level",         p->spinLevel         ? p->spinLevel->value()             : 255);
+        o2.insert("stepMs",        p->spinStepMs        ? p->spinStepMs->value()            : 100);
+        o2.insert("feedOut",       p->chkFeedOut        ? p->chkFeedOut->isChecked()        : false);
+        o2.insert("feedIn",        p->chkFeedIn         ? p->chkFeedIn->isChecked()         : false);
+        return o2;
+    };
+    o.insert("netArtNet", saveNet(m_artnetTest));
+    o.insert("netSacn",   saveNet(m_sacnTest));
+    o.insert("netNpu",    saveNet(m_npuTest));
+
+    // ---- DMX512 测试页 ----
+    {
+        QJsonObject d;
+        d.insert("txPort",      m_dmxTxPort      ? m_dmxTxPort->currentText()     : QString());
+        d.insert("rxPort",      m_dmxRxPort      ? m_dmxRxPort->currentText()     : QString());
+        d.insert("frameRate",   m_dmxFrameRate   ? m_dmxFrameRate->value()        : 44);
+        d.insert("mode",        m_dmxMode        ? m_dmxMode->currentIndex()      : 0);
+        d.insert("channel",     m_dmxChannel     ? m_dmxChannel->value()          : 1);
+        d.insert("level",       m_dmxLevel       ? m_dmxLevel->value()            : 255);
+        d.insert("stepMs",      m_dmxStepMs      ? m_dmxStepMs->value()           : 100);
+        d.insert("breakMode",   m_dmxBreakMode   ? m_dmxBreakMode->currentIndex() : 0);
+        d.insert("loopbackSim", m_dmxLoopbackSim ? m_dmxLoopbackSim->isChecked()  : false);
+        d.insert("feedOut",     m_dmxFeedOut     ? m_dmxFeedOut->isChecked()      : false);
+        d.insert("feedIn",      m_dmxFeedIn      ? m_dmxFeedIn->isChecked()       : false);
+        o.insert("dmxTest", d);
+    }
 
     QFile f(uiConfigPath());
     if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -934,7 +1007,20 @@ void ArtNetRecorderMainWindow::loadUiConfig() {
 
     auto selectByText = [](QComboBox *combo, const QString &text) {
         if (!combo || text.isEmpty()) return;
-        const int idx = combo->findText(text);
+        int idx = combo->findText(text);
+        if (idx < 0) idx = combo->findData(text);  // 裸端口名 (如 "COM44") 直接匹配 userData
+        if (idx < 0) {
+            // 带描述后缀的文本 (如 "COM44  (WCH USB-SERIAL Ch C)"): 拔插/驱动变化会使
+            // 显示文本与保存值不一致, 取首个空格/左括号前的端口名再按 userData 匹配,
+            // 避免静默回落到 index 0 (开错串口)
+            QString token = text;
+            int cut = token.size();
+            const int sp = token.indexOf(QLatin1Char(' '));
+            const int par = token.indexOf(QLatin1Char('('));
+            if (sp >= 0) cut = qMin(cut, sp);
+            if (par >= 0) cut = qMin(cut, par);
+            idx = combo->findData(token.left(cut));
+        }
         if (idx >= 0) combo->setCurrentIndex(idx);
     };
     selectByText(m_cmbMidiDevice, o.value("midiIn").toString());
@@ -946,7 +1032,95 @@ void ArtNetRecorderMainWindow::loadUiConfig() {
     }
     updateClockConfigRows();
 
+    // ---- Art-Net → DMX 桥接页 ----
+    const QJsonObject b = o.value("bridge").toObject();
+    if (!b.isEmpty()) {
+        if (m_brListenIp && b.contains("listenIp"))
+            m_brListenIp->setText(b.value("listenIp").toString());
+        if (m_brListenPort && b.contains("listenPort"))
+            m_brListenPort->setValue(b.value("listenPort").toInt());
+        if (m_brFeedOut && b.contains("feedOut"))
+            m_brFeedOut->setChecked(b.value("feedOut").toBool());
+        if (m_brFeedIn && b.contains("feedIn"))
+            m_brFeedIn->setChecked(b.value("feedIn").toBool());
+        if (m_brLogAllRx && b.contains("logAllRx"))
+            m_brLogAllRx->setChecked(b.value("logAllRx").toBool());
+        const QJsonArray rows = b.value("rows").toArray();
+        for (int i = 0; i < rows.size() && i < kArtToDmxOuts; ++i) {
+            const QJsonObject r = rows.at(i).toObject();
+            auto &row = m_brOuts[i];
+            if (row.cmbPort)   selectByText(row.cmbPort, r.value("port").toString());
+            if (row.spinStart && r.contains("start"))   row.spinStart->setValue(r.value("start").toInt());
+            if (row.spinSpan  && r.contains("span"))    row.spinSpan->setValue(r.value("span").toInt());
+            if (row.chkEnabled && r.contains("enabled")) row.chkEnabled->setChecked(r.value("enabled").toBool());
+        }
+    }
+
+    // ---- 网络测试页: 目标 IP/端口/域/帧率等输入项 ----
+    auto loadNet = [](NetTestPage *p, const QJsonObject &n) {
+        if (!p || n.isEmpty()) return;
+        if (p->editTargetIp && n.contains("targetIp"))
+            p->editTargetIp->setText(n.value("targetIp").toString());
+        if (p->spinTargetPort && n.contains("targetPort"))
+            p->spinTargetPort->setValue(n.value("targetPort").toInt());
+        if (p->spinListenPort && n.contains("listenPort"))
+            p->spinListenPort->setValue(n.value("listenPort").toInt());
+        if (p->spinUniverse && n.contains("universe"))
+            p->spinUniverse->setValue(n.value("universe").toInt());
+        if (p->spinUniverseCount && n.contains("universeCount"))
+            p->spinUniverseCount->setValue(n.value("universeCount").toInt());
+        if (p->spinPriority && n.contains("priority"))
+            p->spinPriority->setValue(n.value("priority").toInt());
+        if (p->spinFrameRate && n.contains("frameRate"))
+            p->spinFrameRate->setValue(n.value("frameRate").toInt());
+        if (p->cmbMode && n.contains("mode"))
+            p->cmbMode->setCurrentIndex(n.value("mode").toInt());
+        if (p->spinChannel && n.contains("channel"))
+            p->spinChannel->setValue(n.value("channel").toInt());
+        if (p->spinLevel && n.contains("level"))
+            p->spinLevel->setValue(n.value("level").toInt());
+        if (p->spinStepMs && n.contains("stepMs"))
+            p->spinStepMs->setValue(n.value("stepMs").toInt());
+        if (p->chkFeedOut && n.contains("feedOut"))
+            p->chkFeedOut->setChecked(n.value("feedOut").toBool());
+        if (p->chkFeedIn && n.contains("feedIn"))
+            p->chkFeedIn->setChecked(n.value("feedIn").toBool());
+    };
+    loadNet(m_artnetTest, o.value("netArtNet").toObject());
+    loadNet(m_sacnTest,   o.value("netSacn").toObject());
+    loadNet(m_npuTest,    o.value("netNpu").toObject());
+
+    // ---- DMX512 测试页 ----
+    const QJsonObject d = o.value("dmxTest").toObject();
+    if (!d.isEmpty()) {
+        if (m_dmxTxPort) selectByText(m_dmxTxPort, d.value("txPort").toString());
+        if (m_dmxRxPort) selectByText(m_dmxRxPort, d.value("rxPort").toString());
+        if (m_dmxFrameRate && d.contains("frameRate"))
+            m_dmxFrameRate->setValue(d.value("frameRate").toInt());
+        if (m_dmxMode && d.contains("mode"))
+            m_dmxMode->setCurrentIndex(d.value("mode").toInt());
+        if (m_dmxChannel && d.contains("channel"))
+            m_dmxChannel->setValue(d.value("channel").toInt());
+        if (m_dmxLevel && d.contains("level"))
+            m_dmxLevel->setValue(d.value("level").toInt());
+        if (m_dmxStepMs && d.contains("stepMs"))
+            m_dmxStepMs->setValue(d.value("stepMs").toInt());
+        if (m_dmxBreakMode && d.contains("breakMode"))
+            m_dmxBreakMode->setCurrentIndex(d.value("breakMode").toInt());
+        if (m_dmxLoopbackSim && d.contains("loopbackSim"))
+            m_dmxLoopbackSim->setChecked(d.value("loopbackSim").toBool());
+        if (m_dmxFeedOut && d.contains("feedOut"))
+            m_dmxFeedOut->setChecked(d.value("feedOut").toBool());
+        if (m_dmxFeedIn && d.contains("feedIn"))
+            m_dmxFeedIn->setChecked(d.value("feedIn").toBool());
+    }
+
     logInfo(tr("已加载配置: %1").arg(uiConfigPath()));
+}
+
+void ArtNetRecorderMainWindow::closeEvent(QCloseEvent *ev) {
+    saveUiConfig();   // 关窗自动持久化全部输入项 (IP/端口/串口/勾选)
+    TestWindowBase::closeEvent(ev);
 }
 
 void ArtNetRecorderMainWindow::onNavChanged(int row) {
@@ -954,117 +1128,62 @@ void ArtNetRecorderMainWindow::onNavChanged(int row) {
 }
 
 // ============================================================
-// 分组时间片任务调度器 — 收敛各测试页的周期 QTimer
-//   流组: 5ms 精确时间片轮询, 仅 Running 且所属页可见的任务累计 accMs,
-//         到期触发 onTick 并在同一处判定 deadlineMs (原子结束判定)
-//   统计组: 300ms 轮询注册的低频统计回调, 只执行当前可见页的
+// 测试页周期任务 — 每任务独立 QTimer, 始终运行 (与当前页无关)
+//   流任务: startStreamTask/stopStreamTask 控制专属定时器;
+//           deadlineMs>0 时累计运行时长到达自动结束
+//   统计任务: 注册即 300ms 周期启动, 持续刷新
+// 历史: 曾改为"分组时间片调度器 + 仅当前可见页执行", 切页后周期发送/
+//       统计全部停摆, 实时输入/输出/回环异常, 故整体回退
 // ============================================================
-
-// 沿父链找到 m_stack 的直接子页并返回其索引; 页面尚未入栈返回 -1
-static int stackIndexOfWidget(QStackedWidget *stack, QWidget *w) {
-    for (QWidget *p = w; p; p = p->parentWidget())
-        if (p->parentWidget() == stack) return stack->indexOf(p);
-    return -1;
-}
 
 int ArtNetRecorderMainWindow::addStreamTask(QWidget *page, std::function<void()> onTick,
                                             qint64 deadlineMs, std::function<void()> onFinished) {
+    Q_UNUSED(page);
     StreamTask t;
-    t.page       = page;
-    t.pageId     = page ? kPagePending : kPageAlways;   // 构建期未入栈, 首次 tick 解析
     t.deadlineMs = deadlineMs;
     t.onTick     = std::move(onTick);
     t.onFinished = std::move(onFinished);
+    t.timer      = new QTimer(this);
     m_streamTasks.append(t);
-    return m_streamTasks.size() - 1;
+    const int id = m_streamTasks.size() - 1;
+    connect(m_streamTasks[id].timer, &QTimer::timeout, this, [this, id]{
+        StreamTask &tk = m_streamTasks[id];
+        tk.runMs += tk.periodMs;
+        if (tk.onTick) tk.onTick();
+        // 结束判定: tick 执行完在同一处判断累计时长
+        if (tk.deadlineMs > 0 && tk.runMs >= tk.deadlineMs) {
+            tk.timer->stop();
+            if (tk.onFinished) tk.onFinished();
+        }
+    });
+    return id;
 }
 
 int ArtNetRecorderMainWindow::addStatTask(QWidget *page, std::function<void()> onTick) {
+    Q_UNUSED(page);
     StatTask t;
-    t.page   = page;
-    t.pageId = page ? kPagePending : kPageAlways;
     t.onTick = std::move(onTick);
+    t.timer  = new QTimer(this);
     m_statTasks.append(t);
-    return m_statTasks.size() - 1;
+    const int id = m_statTasks.size() - 1;
+    connect(m_statTasks[id].timer, &QTimer::timeout, this, [this, id]{
+        if (m_statTasks[id].onTick) m_statTasks[id].onTick();
+    });
+    m_statTasks[id].timer->start(300);
+    return id;
 }
 
 void ArtNetRecorderMainWindow::startStreamTask(int id, int periodMs) {
     if (id < 0 || id >= m_streamTasks.size()) return;
     StreamTask &t = m_streamTasks[id];
     t.periodMs = qMax(1, periodMs);
-    t.accMs    = 0;
     t.runMs    = 0;
-    t.state    = StreamTask::Running;
+    t.timer->start(t.periodMs);
 }
 
 void ArtNetRecorderMainWindow::stopStreamTask(int id) {
     if (id < 0 || id >= m_streamTasks.size()) return;
-    m_streamTasks[id].state = StreamTask::Idle;
-}
-
-void ArtNetRecorderMainWindow::removeTasksOfPage(QWidget *page) {
-    // 页销毁时统一调用; erase 会使其余任务 id 失效, 本窗口页面常驻不触发
-    m_streamTasks.erase(std::remove_if(m_streamTasks.begin(), m_streamTasks.end(),
-                          [page](const StreamTask &t){ return t.page == page; }),
-                        m_streamTasks.end());
-    m_statTasks.erase(std::remove_if(m_statTasks.begin(), m_statTasks.end(),
-                          [page](const StatTask &t){ return t.page == page; }),
-                      m_statTasks.end());
-}
-
-void ArtNetRecorderMainWindow::onSchedStreamTick() {
-    if (!m_stack) return;
-    const int cur = m_stack->currentIndex();
-    for (StreamTask &t : m_streamTasks) {
-        if (t.state != StreamTask::Running) continue;
-        if (t.pageId == kPagePending) {
-            const int idx = stackIndexOfWidget(m_stack, t.page);
-            if (idx < 0) continue;                    // 页面未入栈, 下个时间片再试
-            t.pageId = idx;
-        }
-        if (t.pageId != kPageAlways && t.pageId != cur) continue;   // 非当前页不累计
-        t.accMs += 5;
-        t.runMs += 5;
-        if (t.accMs < t.periodMs) continue;
-        t.accMs -= t.periodMs;
-        if (t.onTick) t.onTick();
-        // 原子结束判定: tick 执行完在同一处判断累计时长
-        if (t.deadlineMs > 0 && t.runMs >= t.deadlineMs) {
-            t.state = StreamTask::Finished;
-            if (t.onFinished) t.onFinished();
-        }
-    }
-}
-
-void ArtNetRecorderMainWindow::onSchedStatTick() {
-    if (!m_stack) return;
-    const int cur = m_stack->currentIndex();
-    for (StatTask &t : m_statTasks) {
-        if (t.pageId == kPagePending) {
-            const int idx = stackIndexOfWidget(m_stack, t.page);
-            if (idx < 0) continue;
-            t.pageId = idx;
-        }
-        if (t.pageId != kPageAlways && t.pageId != cur) continue;   // 只刷新当前可见页
-        if (t.onTick) t.onTick();
-    }
-}
-
-void ArtNetRecorderMainWindow::onSchedPageChanged(int cur) {
-    const int prev = m_schedCurPage;
-    m_schedCurPage = cur;
-    for (StreamTask &t : m_streamTasks) {
-        if (t.pageId == kPagePending) {
-            const int idx = stackIndexOfWidget(m_stack, t.page);
-            if (idx >= 0) t.pageId = idx;
-        }
-        if (t.pageId == prev && t.state == StreamTask::Running) {
-            t.state = StreamTask::Paused;
-        } else if (t.pageId == cur && t.state == StreamTask::Paused) {
-            t.state = StreamTask::Running;
-            t.accMs = 0;                              // 清零防补发爆发
-        }
-    }
+    m_streamTasks[id].timer->stop();
 }
 
 // ============================================================
@@ -1957,17 +2076,29 @@ void ArtNetRecorderMainWindow::startDmxTestTx() {
     if (m_dmxRxTestMode) stopDmxRxTest();   // 收发互斥
 
     const QString tx = m_dmxTxPort->currentText();
+    // 接收端口可用且与发送不同 → 发送不可用时自动降级为"仅接收测试", 不静默丢弃接收配置
+    const QString rxPre = m_dmxRxPort ? m_dmxRxPort->currentText() : QString();
+    const bool rxSelectable = !rxPre.isEmpty() && !rxPre.startsWith("(") && rxPre != tx;
     if (tx.isEmpty() || tx.startsWith("(")) {
+        if (rxSelectable) {
+            appendLog(tr("DMX512 测试: 未选择发送端口, 自动转为仅接收测试 (%1)").arg(rxPre), "warn");
+            startDmxRxTest();
+            return;
+        }
         appendLog(tr("DMX512 测试: 请先选择发送端口"), "error");
         return;
     }
 
     m_dmxTxSerial = new QSerialPort(this);
     if (!openDmxPort(m_dmxTxSerial, tx)) {
-        appendLog(tr("DMX512 测试: 打开 %1 失败 (%2)")
+        appendLog(tr("DMX512 测试: 打开 %1 失败 (%2) — 该端口可能正被桥接或其他程序占用")
                       .arg(tx, m_dmxTxSerial->errorString()), "error");
         delete m_dmxTxSerial;
         m_dmxTxSerial = nullptr;
+        if (rxSelectable) {
+            appendLog(tr("DMX512 测试: 发送端口不可用, 自动转为仅接收测试 (%1)").arg(rxPre), "warn");
+            startDmxRxTest();
+        }
         return;
     }
 
@@ -2096,6 +2227,12 @@ void ArtNetRecorderMainWindow::stopDmxRxTest() {
 void ArtNetRecorderMainWindow::writeDmxTestFrame() {
     if (!m_dmxTxSerial || !m_dmxTxSerial->isOpen()) return;
 
+    // 背压保护: 上一帧仍在串口缓冲排队时跳过本帧。
+    // 历史问题: 每帧 flush() 在 UI 线程阻塞约 21ms (513 字节 @250000),
+    // 40fps 时 UI 线程 80%+ 时间被占死, 桥接 23ms 节拍与实时页刷新被饿死,
+    // 表现为"DMX512 测试页发送期间, 实时输入/输出数据卡住不动"。
+    if (m_dmxTxSerial->bytesToWrite() > 0) return;
+
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     const int mode = m_dmxMode ? m_dmxMode->currentIndex() : 0;   // 0 恒值 1 扫描 2 走灯
     const int ch = m_dmxChannel ? (m_dmxChannel->value() - 1) : 0;
@@ -2114,15 +2251,19 @@ void ArtNetRecorderMainWindow::writeDmxTestFrame() {
         m_dmxTxBuf.fill(0);
         m_dmxTxBuf[m_dmxScanCh] = char(255);
     } else {
-        // 逐通道走灯: 指定通道 0→255→0 往返
+        // 逐通道走灯: 光点从通道1起逐通道前进 (每 步进间隔 前进 1 个通道),
+        // 头部通道用「电平」亮度, 后方 7 个通道渐暗形成拖尾, 512 通道循环
         if (nowMs - m_dmxLastStepMs >= stepMs) {
             m_dmxLastStepMs = nowMs;
-            m_dmxRamp += m_dmxRampUp ? 5 : -5;
-            if (m_dmxRamp >= 255) { m_dmxRamp = 255; m_dmxRampUp = false; }
-            if (m_dmxRamp <= 0)   { m_dmxRamp = 0;   m_dmxRampUp = true; }
+            m_dmxScanCh = (m_dmxScanCh + 1) % 512;
         }
         m_dmxTxBuf.fill(0);
-        if (ch >= 0 && ch < 512) m_dmxTxBuf[ch] = char(m_dmxRamp);
+        const int head = m_dmxLevel ? m_dmxLevel->value() : 255;
+        const int fade = head / 8 + 1;
+        for (int t = 0; t < 8; ++t) {
+            const int idx = (m_dmxScanCh - t + 512) % 512;
+            m_dmxTxBuf[idx] = char(qMax(0, head - t * fade));
+        }
     }
 
     QByteArray frame;
@@ -2151,10 +2292,28 @@ void ArtNetRecorderMainWindow::writeDmxTestFrame() {
     }
     // breakMode == 2: 不发送 Break, 仅发起始码 + 数据
 
+    // 异步写入: 数据进驱动缓冲由后台发送, 不在 UI 线程等待发送完成
     const qint64 written = m_dmxTxSerial->write(frame);
-    m_dmxTxSerial->flush();
     if (written > 0) m_dmxTxBytes += quint64(written);
     m_dmxTxCount++;
+
+    // 黑匣子 Tx 日志: 每秒一行 (端口/写字节/窗口帧数/HEX 前缀)
+    {
+        static QElapsedTimer t;
+        static int winFrames = 0;
+        if (!t.isValid()) t.start();
+        winFrames++;
+        if (t.elapsed() >= 1000) {
+            QString hex;
+            for (int i = 0; i < qMin(12, frame.size()); ++i)
+                hex += QString(" %1").arg(static_cast<quint8>(frame[i]), 2, 16, QChar('0')).toUpper();
+            LOG_INFO(QString("[DMX测试-Tx 黑匣子] port=%1 written=%2 fps=%3 hex=%4 ...")
+                     .arg(m_dmxTxPort ? m_dmxTxPort->currentText() : QString("?"))
+                     .arg(written).arg(winFrames).arg(hex.trimmed()));
+            winFrames = 0;
+            t.restart();
+        }
+    }
 
     // 勾选「发送数据 → 实时输出页」时, 把本帧通道数据送入实时输出监视 (域 0)
     if (m_dmxFeedOut && m_dmxFeedOut->isChecked())
@@ -2180,11 +2339,9 @@ void ArtNetRecorderMainWindow::onDmxTestRxData() {
         if (m_dmxRxRaw.size() > 64) m_dmxRxRaw = m_dmxRxRaw.right(64);
     }
 
-    // 接收帧格式: 0=513(起始码+512) 1=514(起始码前多 1 字节) 2=512(无起始码)
-    int frameLen = 513, dataOff = 1;
-    const int fmt = m_dmxRxFormat ? m_dmxRxFormat->currentIndex() : 0;
-    if (fmt == 1)      { frameLen = 514; dataOff = 2; }
-    else if (fmt == 2) { frameLen = 512; dataOff = 0; }
+    // 接收一律按标准 DMX512 帧: 起始码 0x00 + 512 通道 = 513 字节
+    // (Break 只在发送端定义, 接收端不区分 break 方式)
+    const int frameLen = 513, dataOff = 1;
 
     while (m_dmxRxAccum.size() >= frameLen) {
         const QByteArray frame = m_dmxRxAccum.left(frameLen);
@@ -2203,6 +2360,24 @@ void ArtNetRecorderMainWindow::onDmxTestRxData() {
         const qint64 nowUs = QDateTime::currentMSecsSinceEpoch() * 1000;
         if (m_dmxLastRxUs > 0) m_dmxIntervalUs = nowUs - m_dmxLastRxUs;
         m_dmxLastRxUs = nowUs;
+
+        // 黑匣子 Rx 日志: 每秒一行 (端口/窗口帧数/帧间隔/HEX 前缀)
+        {
+            static QElapsedTimer t;
+            static int winFrames = 0;
+            if (!t.isValid()) t.start();
+            winFrames++;
+            if (t.elapsed() >= 1000) {
+                QString hex;
+                for (int i = 0; i < qMin(12, dmx.size()); ++i)
+                    hex += QString(" %1").arg(static_cast<quint8>(dmx[i]), 2, 16, QChar('0')).toUpper();
+                LOG_INFO(QString("[DMX测试-Rx 黑匣子] port=%1 fps=%2 intervalUs=%3 hex=%4 ...")
+                         .arg(m_dmxRxPort ? m_dmxRxPort->currentText() : QString("?"))
+                         .arg(winFrames).arg(m_dmxIntervalUs).arg(hex.trimmed()));
+                winFrames = 0;
+                t.restart();
+            }
+        }
 
         // 勾选「接收数据 → 实时输入页」时, 把环回收到的通道数据送入实时输入监视 (域 0)
         if (m_dmxFeedIn && m_dmxFeedIn->isChecked())
@@ -2497,6 +2672,11 @@ void ArtNetRecorderMainWindow::writeNetTestFrame(NetTestPage *p) {
     }
 }
 
+// ArtDMX Universe 标准解码: 复用生产层实现 (录制管线与 UI 语义一致)
+static quint16 decodeArtDmxUniverse(const uchar *d) {
+    return ArtNet::decodeUniverse(d);
+}
+
 void ArtNetRecorderMainWindow::onNetTestRx(NetTestPage *p) {
     if (!p || !p->rxSocket) return;
 
@@ -2515,10 +2695,10 @@ void ArtNetRecorderMainWindow::onNetTestRx(NetTestPage *p) {
             const auto *d = reinterpret_cast<const uchar*>(data.constData());
             const quint16 op = quint16(d[8] | (d[9] << 8));
             if (op != ArtNet::OP_DMX) continue;
-            const int len = int(d[16] | (d[17] << 8));
+            const int len = int((d[16] << 8) | d[17]);   // Art-Net Length 为大端
             if (len <= 0) continue;
-            uni = quint16(d[14] | (d[15] << 8));
-            dmx = data.mid(18, qMin(len, 512));
+            uni = decodeArtDmxUniverse(d);
+            dmx = data.mid(19, qMin(len, 512));   // [18]=起始码, 通道从 [19] 起
         } else if (p->type == ProtocolType::Sacn) {
             if (data.size() < 126) continue;
             if (std::memcmp(data.constData() + 4, "ASC-E1.17", 9) != 0) continue;
@@ -4045,6 +4225,53 @@ void ArtNetRecorderMainWindow::rdmHandleResponse(const uchar *r, int payloadSize
 // 页面: Art-Net → DMX512 转换测试
 //   接收 ArtDMX 数据报, 按 8 路输出的域段映射转成 DMX512 串口帧发出.
 // ============================================================
+// 自动配置串口段: 按 COM 号升序把可用串口映射到连续 Universe (每行 1 域, 0..N-1) 并启用,
+// 与 MA2 控台/模拟器默认输出域 0-7 对齐, 避免帧因"未匹配任何串口段"被丢弃
+void ArtNetRecorderMainWindow::autoConfigBridgeRows() {
+    if (m_brSocket) { appendLog(tr("桥接运行中, 请先停止后再自动配置串口段")); return; }
+    const auto ports = QSerialPortInfo::availablePorts();
+    if (ports.isEmpty()) { appendLog(tr("未发现任何串口, 无法自动配置")); return; }
+
+    // 系统枚举顺序不固定 (如 COM33, COM48, COM50...), 按端口名尾部数字自然升序,
+    // 保证映射结果可预测: 最小 COM 号 → Universe 0, 依此类推
+    QStringList names;
+    for (const QSerialPortInfo &pi : ports) names << pi.portName();
+    std::sort(names.begin(), names.end(), [](const QString &a, const QString &b) {
+        const int na = a.section(QRegularExpression("\\D+"), 1).toInt();
+        const int nb = b.section(QRegularExpression("\\D+"), 1).toInt();
+        return na != nb ? na < nb : a < b;
+    });
+
+    int n = 0;
+    for (int i = 0; i < kArtToDmxOuts && i < names.size(); ++i) {
+        ArtToDmxOutput &row = m_brOuts[i];
+        if (!row.cmbPort) continue;
+        const int idx = row.cmbPort->findData(names[i]);
+        if (idx < 0) continue;
+        row.cmbPort->setCurrentIndex(idx);
+        if (row.spinStart) row.spinStart->setValue(i);   // 行 i → Universe i
+        if (row.spinSpan)  row.spinSpan->setValue(1);    // 每个 DMX 输出口只承载 1 个 Universe
+        if (row.chkEnabled) row.chkEnabled->setChecked(true);
+        ++n;
+    }
+    // 未分配串口的行保持禁用, 避免空行干扰
+    for (int i = n; i < kArtToDmxOuts; ++i)
+        if (m_brOuts[i].chkEnabled) m_brOuts[i].chkEnabled->setChecked(false);
+
+    appendLog(tr("已自动配置 %1 个串口段: 串口 → Universe 0..%2 (每行 1 域, 已启用)")
+                  .arg(n).arg(n - 1));
+
+    // 明确输出行→串口映射 (串口打开日志由 worker 线程并发打印, 顺序不代表行序)
+    QString map;
+    for (int i = 0; i < kArtToDmxOuts; ++i) {
+        const ArtToDmxOutput &row = m_brOuts[i];
+        if (row.chkEnabled && row.chkEnabled->isChecked() && row.cmbPort && row.spinStart)
+            map += QString("%1→域%2 ").arg(row.cmbPort->currentData().toString())
+                       .arg(row.spinStart->value());
+    }
+    LOG_INFO(QString("[桥接] 自动配置串口段: %1").arg(map.trimmed()));
+}
+
 void ArtNetRecorderMainWindow::refreshArtToDmxPorts() {
     // 一次枚举, 刷新全部 8 行的串口下拉, 尽量保留各行已选项
     QStringList keeps;
@@ -4077,6 +4304,7 @@ void ArtNetRecorderMainWindow::startArtToDmx() {
     // 全部端口在同一绝对时刻 (QPC) 齐发 BREAK, 端口间偏差从方案1+2 的 ~1ms 降到数十微秒;
     // 单口打开失败只记日志, 不影响其余行
     QStringList syncNames;
+    QStringList usedPorts;   // 一个串口只能被一个 worker 独占, 多行选同一口会"拒绝访问"
     for (int i = 0; i < kArtToDmxOuts; ++i) {
         ArtToDmxOutput &row = m_brOuts[i];
         row.slot = -1;
@@ -4084,15 +4312,39 @@ void ArtNetRecorderMainWindow::startArtToDmx() {
                                      ? row.cmbPort->currentData().toString() : QString();
         if (row.chkEnabled && row.chkEnabled->isChecked() && portName.isEmpty())
             appendLog(tr("Art-Net→DMX: 输出 %1 已启用但未选择串口").arg(i + 1), "warn");
+        if (!portName.isEmpty() && usedPorts.contains(portName)) {
+            appendLog(tr("Art-Net→DMX: 输出 %1 与其他行重复使用串口 %2, 已跳过该行 "
+                         "(一个串口只能接一路 DMX 线, 请为多行选择不同串口)")
+                          .arg(i + 1).arg(portName), "warn");
+            syncNames << QString();
+            continue;
+        }
+        if (!portName.isEmpty())
+            usedPorts << portName;
         syncNames << portName;
     }
-    const QStringList syncFailed = m_brGroup.start(syncNames);
+    // 黑匣子取证: 记录启动瞬间实际会打开哪些行/端口 (只有勾选"启用"的行才出现在这里)
+    {
+        QString s;
+        for (int i = 0; i < kArtToDmxOuts; ++i) {
+            if (!syncNames[i].isEmpty())
+                s += QString("行%1=%2 域%3×%4; ").arg(i + 1).arg(syncNames[i])
+                         .arg(m_brOuts[i].spinStart->value()).arg(m_brOuts[i].spinSpan->value());
+        }
+        LOG_INFO(QString("[桥接启动 黑匣子] Break方式=%1 将打开: %2")
+                     .arg(m_dmxBreakMode ? m_dmxBreakMode->currentIndex() : 0)
+                     .arg(s.isEmpty() ? tr("(无启用行)") : s.trimmed()));
+    }
+    // Break 方式统一跟随 DMX512 测试页的选择
+    const QStringList syncFailed =
+        m_brGroup.start(syncNames, 250000, m_dmxBreakMode ? m_dmxBreakMode->currentIndex() : 0);
     int opened = 0;
     QStringList openedDesc;
     for (int i = 0; i < kArtToDmxOuts; ++i) {
         if (syncNames[i].isEmpty() || syncFailed.contains(syncNames[i])) {
             if (!syncNames[i].isEmpty() && syncFailed.contains(syncNames[i]))
-                appendLog(tr("Art-Net→DMX: 打开串口 %1 失败 (输出 %2)")
+                appendLog(tr("Art-Net→DMX: 打开串口 %1 失败 (输出 %2) — 端口被占用: "
+                             "检查 DMX512 测试页是否正在用同一串口发送/接收, 或关闭其他串口工具")
                               .arg(syncNames[i]).arg(i + 1), "error");
             continue;
         }
@@ -4222,22 +4474,67 @@ void ArtNetRecorderMainWindow::onArtToDmxDatagram() {
         QByteArray data;
         data.resize(int(sz));
         const qint64 recvUs = QDateTime::currentMSecsSinceEpoch() * 1000;
-        if (m_brSocket->readDatagram(data.data(), data.size()) < 0) break;
+        QHostAddress sender;
+        quint16 senderPort = 0;
+        if (m_brSocket->readDatagram(data.data(), data.size(), &sender, &senderPort) < 0) break;
+
+        // 「记录入包」开关: 每个 UDP 数据报都打印原始 HEX (含非 ArtDMX/畸形包),
+        // 限流 30 行/秒, 超出计数汇总, 避免 250 包/秒刷屏
+        if (m_brLogAllRx && m_brLogAllRx->isChecked()) {
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            if (nowMs - m_brRxLogWinMs >= 1000) {
+                if (m_brRxLogSuppressed > 0)
+                    LOG_INFO(QString("[入包] 本秒另有限流抑制的 %1 个包未打印").arg(m_brRxLogSuppressed));
+                m_brRxLogWinMs = nowMs;
+                m_brRxLogThisSec = 0;
+                m_brRxLogSuppressed = 0;
+            }
+            if (m_brRxLogThisSec < 30) {
+                ++m_brRxLogThisSec;
+                const int hxLen = qMin<int>(data.size(), 20);
+                QString hex = QString(data.left(hxLen).toHex(' ')).toUpper();
+                if (data.size() > hxLen) hex += " ...";
+                const QString op = data.size() >= 10
+                    ? QString("0x%1").arg(quint16(reinterpret_cast<const uchar*>(data.constData())[8] |
+                        (quint16(reinterpret_cast<const uchar*>(data.constData())[9]) << 8)), 4, 16, QChar('0'))
+                    : QString("短包");
+                LOG_INFO(QString("[入包] %1B ← %2:%3 op=%4 | %5")
+                             .arg(data.size()).arg(sender.toString()).arg(senderPort).arg(op).arg(hex));
+            } else {
+                ++m_brRxLogSuppressed;
+            }
+        }
 
         if (data.size() < 18) { ++m_brDropCount; continue; }
         if (std::memcmp(data.constData(), "Art-Net\0", 8) != 0) { ++m_brDropCount; continue; }
         const auto *d = reinterpret_cast<const uchar*>(data.constData());
         if (quint16(d[8] | (d[9] << 8)) != ArtNet::OP_DMX) { ++m_brDropCount; continue; }
 
-        const quint16 uni = quint16(d[14] | ((d[15] & 0x7F) << 8));
-        const int len = int(d[16] | (d[17] << 8));
+        const quint16 uni = decodeArtDmxUniverse(d);   // 标准 Net/SubNet/SubUni 解码
+        const int len = int((d[16] << 8) | d[17]);   // Art-Net Length 为大端
         if (len <= 0) { ++m_brDropCount; continue; }
 
         m_brRxCount++;
         m_brLastUni = uni;
-        m_brLastDmx = data.mid(18, qMin(len, 512));
+
+        // 真机调试: 出现新 Universe 时输出一次标准解码结果 (每个域仅记录一次)
+        if (!m_brLoggedUnis.contains(uni)) {
+            m_brLoggedUnis.insert(uni);
+            LOG_INFO(QString("[桥接] 收到 Universe=%1 (Net%2/SubNet%3/Uni%4) Length=%5 seq=%6")
+                         .arg(uni).arg((uni >> 8) & 0x7F).arg((uni >> 4) & 0x0F)
+                         .arg(uni & 0x0F).arg(len).arg(d[12]));
+        }
+
+        // [18] 是 DMX 起始码 (0x00), 通道数据从 [19] 开始;
+        // 若从 18 取会把起始码当成通道 1, 全部通道右移 1 位
+        m_brLastDmx = data.mid(19, qMin(len, 512));
         if (m_brLastDmx.size() < 512)
             m_brLastDmx.append(QByteArray(512 - m_brLastDmx.size(), 0));
+
+        // 勾选「接收数据 → 实时输入页」时, 收到的帧按原始 Universe 送入实时输入监视
+        // (放在路由之前: 未匹配任何串口段的帧也能看到)
+        if (m_brFeedIn && m_brFeedIn->isChecked())
+            feedLiveUniverse(true, uni, m_brLastDmx, recvUs);
 
         // 路由: 第一个 启用 && 同步槽位已打开 && universe ∈ [起始, 起始+覆盖数) 的行;
         // 只更新该行的帧缓存并置脏, 实际发送交给统一节拍 tickArtToDmxBatch
@@ -4250,7 +4547,16 @@ void ArtNetRecorderMainWindow::onArtToDmxDatagram() {
             const int span  = row.spinSpan  ? row.spinSpan->value()  : 1;
             if (int(uni) >= start && int(uni) < start + span) { targetIdx = i; break; }
         }
-        if (targetIdx < 0) { ++m_brDropCount; continue; }
+        if (targetIdx < 0) {
+            ++m_brDropCount;
+            // 诊断: 每个被丢弃的 Universe 只提示一次, 便于定位串口段配置缺口
+            if (!m_brDropUnis.contains(uni)) {
+                m_brDropUnis.insert(uni);
+                LOG_INFO(QString("[桥接] Universe=%1 未匹配任何启用的串口段, 帧被丢弃 (检查起始域/覆盖数或串口是否已打开)")
+                             .arg(uni));
+            }
+            continue;
+        }
 
         ArtToDmxOutput &row = m_brOuts[targetIdx];
         row.frame = m_brLastDmx;
@@ -4280,6 +4586,36 @@ void ArtNetRecorderMainWindow::tickArtToDmxBatch() {
         }
     }
     m_brGroup.commit(frames, DmxSyncGroup::nowUs() + kDmxSyncLeadUs);
+
+    // 黑匣子发送日志: 每 2 秒输出各打开槽位的 端口/域/帧数(增量)/帧长/HEX 前缀
+    // (参照工业通信黑匣子: timestamp 由 Logger 自带, 此处补 direction=Tx + 原始数据;
+    //  frames 增量=0 而 rx 有包 → 发送链路断; isOpen 缺失 → 串口没打开)
+    static QElapsedTimer txLogClock;
+    static QVector<qint64> txPrev;
+    if (!txLogClock.isValid()) {
+        txLogClock.start();
+    } else if (txLogClock.elapsed() >= 2000) {
+        txLogClock.restart();
+        txPrev.resize(m_brGroup.count());
+        QString s;
+        for (int i = 0; i < kArtToDmxOuts; ++i) {
+            const int slot = m_brOuts[i].slot;
+            if (slot < 0 || !m_brGroup.isOpen(slot)) continue;
+            const qint64 cur = m_brGroup.framesSent(slot);
+            const qint64 dlt = cur - txPrev.value(slot);
+            txPrev[slot] = cur;
+            QString hex;
+            const QByteArray &fr = m_brOuts[i].frame;
+            for (int k = 0; k < qMin(12, fr.size()); ++k)
+                hex += QString(" %1").arg(static_cast<quint8>(fr[k]), 2, 16, QChar('0')).toUpper();
+            s += QString("port=%1 uni=%2 frames=%3(+%4) len=%5 hex=%6 | ")
+                    .arg(m_brOuts[i].cmbPort->currentText())
+                    .arg(m_brOuts[i].spinStart->value())
+                    .arg(cur).arg(dlt).arg(fr.size()).arg(hex.trimmed());
+        }
+        if (!s.isEmpty())
+            LOG_INFO(QString("[DMX-Tx 黑匣子] %1").arg(s.left(s.size() - 2)));
+    }
 }
 
 QWidget *ArtNetRecorderMainWindow::buildPageArtToDmx() {
@@ -4318,8 +4654,20 @@ QWidget *ArtNetRecorderMainWindow::buildPageArtToDmx() {
     m_brListenPort = new QSpinBox; m_brListenPort->setRange(1, 65535); m_brListenPort->setValue(6454);
     m_brFeedOut   = new QCheckBox(tr("转换结果 → 实时输出页"));
     m_brFeedOut->setChecked(true);
+    m_brFeedIn    = new QCheckBox(tr("接收数据 → 实时输入页"));
+    m_brFeedIn->setChecked(true);
+    m_brFeedIn->setToolTip(tr("勾选后, 收到的 ArtDMX 帧 (按原始 Universe) 会同步写入实时输入页, 未匹配串口段的帧也可见"));
     auto *btnRefresh = new QPushButton(tr("刷新端口"));
     btnRefresh->setProperty("action", "tool");
+    auto *btnAutoCfg = new QPushButton(tr("自动配置串口段"));
+    btnAutoCfg->setProperty("action", "tool");
+    btnAutoCfg->setToolTip(tr("按顺序把可用串口映射到连续 Universe (每行 1 域, 0..N-1) 并启用,\n"
+                              "匹配 MA2 控台/模拟器默认输出域 0-7, 避免帧因无匹配串口段被丢弃"));
+    m_brLogAllRx = new QCheckBox(tr("记录入包"));
+    m_brLogAllRx->setToolTip(tr("把每个收到的 UDP 包原始 HEX 写入日志 (含非 ArtDMX/被过滤的包),\n"
+                                "用于对照控台/模拟器抓包校准协议字段; 限流 30 行/秒, 诊断完建议关闭"));
+    if (qEnvironmentVariableIntValue("ARTNET_UI_BRIDGE_LOGALL") == 1)
+        m_brLogAllRx->setChecked(true);   // 自动化冒烟测试钩子
     rowTop->addWidget(new QLabel(tr("监听 IP:")));
     rowTop->addWidget(m_brListenIp);
     rowTop->addSpacing(10);
@@ -4327,7 +4675,11 @@ QWidget *ArtNetRecorderMainWindow::buildPageArtToDmx() {
     rowTop->addWidget(m_brListenPort);
     rowTop->addSpacing(18);
     rowTop->addWidget(m_brFeedOut);
+    rowTop->addSpacing(12);
+    rowTop->addWidget(m_brFeedIn);
     rowTop->addStretch();
+    rowTop->addWidget(m_brLogAllRx);
+    rowTop->addWidget(btnAutoCfg);
     rowTop->addWidget(btnRefresh);
     cfg->addLayout(rowTop);
 
@@ -4354,7 +4706,7 @@ QWidget *ArtNetRecorderMainWindow::buildPageArtToDmx() {
         auto *idx = makeHead(QString::number(i + 1));
         idx->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         row.chkEnabled = new QCheckBox;
-        row.chkEnabled->setChecked(i == 0);   // 第 1 行默认启用, 沿用原单串口默认值
+        row.chkEnabled->setChecked(false);    // 默认不启用: 避免下拉框恰好指向某口时被误开 (由配置恢复)
         row.cmbPort = new QComboBox; row.cmbPort->setMinimumWidth(170);
         row.spinStart = new QSpinBox; row.spinStart->setRange(0, 32767); row.spinStart->setValue(i);
         row.spinSpan  = new QSpinBox; row.spinSpan->setRange(1, 8);      row.spinSpan->setValue(1);
@@ -4376,6 +4728,7 @@ QWidget *ArtNetRecorderMainWindow::buildPageArtToDmx() {
     auto *rowBtn = new QHBoxLayout;
     rowBtn->setContentsMargins(0, 0, 0, 0);
     rowBtn->addWidget(m_btnBrToggle);
+    rowBtn->addSpacing(12);
     rowBtn->addWidget(m_lblBrState);
     rowBtn->addStretch();
     cfg->addLayout(rowBtn);
@@ -4436,12 +4789,15 @@ QWidget *ArtNetRecorderMainWindow::buildPageArtToDmx() {
     });
 
     connect(btnRefresh, &QPushButton::clicked, this, [this]{ refreshArtToDmxPorts(); });
+    connect(btnAutoCfg, &QPushButton::clicked, this, [this]{ autoConfigBridgeRows(); });
     connect(m_btnBrToggle, &QPushButton::clicked, this, [this]{
         if (m_brSocket) stopArtToDmx();
         else startArtToDmx();
     });
 
     refreshArtToDmxPorts();
+    if (qEnvironmentVariableIntValue("ARTNET_UI_BRIDGE_AUTOCONFIG") == 1)
+        QTimer::singleShot(400, this, [this]{ autoConfigBridgeRows(); });
     if (qEnvironmentVariableIntValue("ARTNET_UI_BRIDGE_AUTOSTART") == 1)
         QTimer::singleShot(700, this, [this]{ startArtToDmx(); });
 
@@ -4845,20 +5201,39 @@ void ArtNetRecorderMainWindow::startNpuToDmx() {
         return;
     }
 
-    // 复用生产 NpuSource: 自管 socket + 包解析, 经 frameReceived 送出 LightFrame
+    // 接收源: 简化模式复用生产 NpuSource; Ma-Net2 模式用假 NPU 设备模拟源
+    // (响应 MA2 握手并接收 DMX 推送), 两者均经 frameReceived 送出 LightFrame
     const QString bindIp = m_np2dListenIp && !m_np2dListenIp->text().trimmed().isEmpty()
                                ? m_np2dListenIp->text().trimmed() : QStringLiteral("0.0.0.0");
-    m_np2dSource = new NpuSource(this);
-    connect(m_np2dSource, &NpuSource::frameReceived,
-            this, [this](const LightFrame &f){ onNp2dFrame(f); });
     ConnectionParams params;
     params.protocol = ProtocolType::Npu;
     params.localBindAddress = bindIp;
     params.localPort = quint16(m_np2dListenPort->value());
-    if (!m_np2dSource->start(params)) {
-        appendLog(tr("NPU→DMX: 绑定 NPU 监听 %1:%2 失败").arg(bindIp).arg(params.localPort),
-                  "error");
-        m_np2dSource->deleteLater(); m_np2dSource = nullptr;
+    const bool manetMode = m_cmbNp2dProto && m_cmbNp2dProto->currentData().toInt() == 1;
+    bool srcOk = false;
+    if (manetMode) {
+        m_np2dManet = new MaNet2Source(this);
+        m_np2dManet->setAnnounceEnabled(true);   // 主动宣告, 让 onPC/控台的 NPU 设备列表发现本机
+        connect(m_np2dManet, &MaNet2Source::frameReceived,
+                this, [this](const LightFrame &f){ onNp2dFrame(f); });
+        // 握手/应答报文 HEX 进日志: 真机联调时对照控制台抓包校准字节布局
+        connect(m_np2dManet, &MaNet2Source::packetLogged,
+                this, [this](const QString &line){
+                    appendLog(tr("Ma-Net2: %1").arg(line), "info");
+                    LOG_INFO(QString("Ma-Net2: %1").arg(line));   // 同步到 stdout 便于外部抓日志
+                });
+        connect(m_np2dManet, &MaNet2Source::statusChanged,
+                this, [this](const QString &s){ appendLog(tr("Ma-Net2: %1").arg(s), "info"); });
+        srcOk = m_np2dManet->start(params);
+    } else {
+        m_np2dSource = new NpuSource(this);
+        m_np2dSource->setLogRawPackets(m_np2dLogRx && m_np2dLogRx->isChecked());
+        connect(m_np2dSource, &NpuSource::frameReceived,
+                this, [this](const LightFrame &f){ onNp2dFrame(f); });
+        srcOk = m_np2dSource->start(params);
+    }
+    if (!srcOk) {
+        appendLog(tr("NPU→DMX: 绑定监听 %1:%2 失败").arg(bindIp).arg(params.localPort), "error");
         stopNpuToDmx();
         return;
     }
@@ -4895,6 +5270,11 @@ void ArtNetRecorderMainWindow::stopNpuToDmx() {
         m_np2dSource->deleteLater();
         m_np2dSource = nullptr;
     }
+    if (m_np2dManet) {
+        m_np2dManet->stop();
+        m_np2dManet->deleteLater();
+        m_np2dManet = nullptr;
+    }
     for (int i = 0; i < kNp2dOuts; ++i) {
         m_np2dOuts[i].slot = -1;
         m_np2dOuts[i].dirty = false;
@@ -4912,6 +5292,11 @@ void ArtNetRecorderMainWindow::onNp2dFrame(const LightFrame &frame) {
     m_np2dLastDmx = frame.dmxData;
     if (m_np2dLastDmx.size() < 512)
         m_np2dLastDmx.append(QByteArray(512 - m_np2dLastDmx.size(), 0));
+
+    // 勾选「接收数据 → 实时输入页」时, 收到的帧按原始 Universe 送入实时输入监视
+    // (放在路由之前: 未匹配任何串口段的帧也能看到)
+    if (m_np2dFeedIn && m_np2dFeedIn->isChecked())
+        feedLiveUniverse(true, quint16(uni), m_np2dLastDmx, frame.timestampUs);
 
     // 路由: 第一个 启用 && 同步槽位已打开 && universe ∈ [起始, 起始+覆盖数) 的行;
     // 只更新该行的帧缓存并置脏, 实际发送交给统一节拍 tickNp2dBatch
@@ -4947,6 +5332,136 @@ void ArtNetRecorderMainWindow::tickNp2dBatch() {
     m_np2dGroup.commit(frames, DmxSyncGroup::nowUs() + kDmxSyncLeadUs);
 }
 
+// ARTNET_UI_MANET2_SIM=1 自测: 本机脚本化模拟 grandMA2 控制台, 走完整 Ma-Net2
+// 握手序列 (发现→连接→订阅×4→心跳×3→DMX 流), 验证假 NPU 状态机与帧解析。
+// 不依赖串口: 只启动 MaNet2Source, 帧计数经 onNp2dFrame 正常路由 (无串口时计入丢弃)
+void ArtNetRecorderMainWindow::startManet2ConsoleSim() {
+    if (m_np2dManet || m_np2dSource) return;   // 转换已在运行, 不重复启动
+    m_np2dManet = new MaNet2Source(this);
+    connect(m_np2dManet, &MaNet2Source::frameReceived,
+            this, [this](const LightFrame &f){ onNp2dFrame(f); });
+    connect(m_np2dManet, &MaNet2Source::packetLogged,
+            this, [this](const QString &line){
+                appendLog(tr("Ma-Net2[模拟]: %1").arg(line), "info");
+                LOG_INFO("[MaNet2Sim] " + line);   // 无头验证: 同步到 Logger (stdout)
+            });
+    ConnectionParams params;
+    params.protocol = ProtocolType::Npu;
+    params.localBindAddress = QStringLiteral("127.0.0.1");
+    params.localPort = MaNet2::DEFAULT_PORT;
+    if (!m_np2dManet->start(params)) {
+        appendLog(tr("Ma-Net2[模拟]: 绑定 127.0.0.1:%1 失败").arg(MaNet2::DEFAULT_PORT), "error");
+        m_np2dManet->deleteLater(); m_np2dManet = nullptr;
+        return;
+    }
+    m_np2dManet->setAnnounceEnabled(true);   // 宣告: 广播 + 登记控台后单播直达 (供控台侧校验)
+
+    auto *console = new QUdpSocket(this);
+    auto seq = QSharedPointer<quint32>::create(1);   // singleShot 延迟执行, 必须共享持有
+    auto annRx = QSharedPointer<int>::create(0);     // 控台视角收到的宣告包计数
+    // 控台侧收包校准: 广播目的端口=8837 与假 NPU 监听端口相同, 本机回环无法用
+    // 两个 8837 socket 区分收发方, 故宣告另走单播直达本 socket; 此处逐包打印
+    // 头校验/opcode/HEX, 供与真机抓包对照校准宣告包格式
+    connect(console, &QUdpSocket::readyRead, console, [console, annRx]{
+        while (console->hasPendingDatagrams()) {
+            const QByteArray p = console->receiveDatagram().data();
+            const bool hdrOk = p.size() >= MaNet2::HEADER_SIZE
+                && quint16(quint8(p[0]) | (quint16(quint8(p[1])) << 8)) == MaNet2::HEADER_MAGIC
+                && quint16(quint8(p[2]) | (quint16(quint8(p[3])) << 8)) == quint16(p.size());
+            const quint16 op = hdrOk ? quint16(quint8(p[4]) | (quint16(quint8(p[5])) << 8)) : 0xFFFF;
+            // 宣告 = 设备端发出的 Discover_Request (应答 0x0101 也含设备名, 不能只按 payload 判)
+            const bool isAnn = hdrOk && op == MaNet2::Discover_Request && p.contains("Virtual NPU");
+            if (isAnn) ++(*annRx);
+            LOG_INFO(QString("[MaNet2Console] RX 0x%1 len=%2 头校验=%3%4 %5")
+                .arg(op, 4, 16, QChar('0')).arg(p.size())
+                .arg(hdrOk ? "OK" : "FAIL").arg(isAnn ? " [宣告]" : "")
+                .arg(QString(p.left(48).toHex())));
+        }
+    });
+    // 控制台→假 NPU 请求包构造 (布局与 MaNet2::HEADER 约定一致)
+    auto makeReq = [seq](quint16 opcode, const QByteArray &payload) {
+        QByteArray pkt(MaNet2::HEADER_SIZE + payload.size(), 0);
+        auto *d = reinterpret_cast<uchar*>(pkt.data());
+        const quint16 total = quint16(pkt.size());
+        d[0] = quint8(MaNet2::HEADER_MAGIC & 0xFF); d[1] = quint8(MaNet2::HEADER_MAGIC >> 8);
+        d[2] = quint8(total & 0xFF); d[3] = quint8(total >> 8);
+        d[4] = quint8(opcode & 0xFF); d[5] = quint8(opcode >> 8);
+        const quint32 s = (*seq)++;
+        d[8]  = quint8(s & 0xFF);        d[9]  = quint8((s >> 8) & 0xFF);
+        d[10] = quint8((s >> 16) & 0xFF); d[11] = quint8(s >> 24);
+        d[12] = 127; d[13] = 0; d[14] = 0; d[15] = 1;          // source 127.0.0.1
+        d[16] = 127; d[17] = 0; d[18] = 0; d[19] = 1;          // target 127.0.0.1
+        if (!payload.isEmpty())
+            std::memcpy(d + MaNet2::HEADER_SIZE, payload.constData(), payload.size());
+        return pkt;
+    };
+    auto sendReq = [console, makeReq](quint16 opcode, const QByteArray &payload) {
+        const QByteArray pkt = makeReq(opcode, payload);
+        console->writeDatagram(pkt, QHostAddress::LocalHost, MaNet2::DEFAULT_PORT);
+    };
+    auto u16le = [](quint16 v) {
+        // 注意: 不能用 QByteArray{char,char} 列表构造 (会匹配 (int size,char) 重载)
+        QByteArray b;
+        b.append(char(v & 0xFF));
+        b.append(char(v >> 8));
+        return b;
+    };
+
+    QTimer::singleShot(100, this, [sendReq]{ sendReq(MaNet2::Discover_Request, QByteArray()); });
+    QTimer::singleShot(300, this, [sendReq]{ sendReq(MaNet2::Connect_Request, QByteArray()); });
+    for (int u = 0; u < 4; ++u) {
+        QTimer::singleShot(500 + u * 100, this, [sendReq, u16le, u]{
+            sendReq(MaNet2::Subscribe_Request, u16le(quint16(u)));
+        });
+    }
+    for (int h = 0; h < 3; ++h) {
+        QTimer::singleShot(1000 + h * 200, this, [sendReq]{ sendReq(MaNet2::Heartbeat_Request, QByteArray()); });
+    }
+    // DMX 流: 4 个域各 10 帧斜坡 (offset0/len512)
+    for (int i = 0; i < 40; ++i) {
+        QTimer::singleShot(1700 + i * 25, this, [console, seq, u16le, i]{
+            const quint16 uni = quint16(i / 10);
+            // 规格: payload = [u16 uni][u16 offset][u16 len][2B 保留][512B 数据] (data@8)
+            QByteArray payload = u16le(uni) + u16le(0) + u16le(512) + QByteArray(2, char(0));
+            payload.append(QByteArray(512, char(10 + i * 6)));
+            QByteArray pkt(MaNet2::HEADER_SIZE + payload.size(), 0);
+            auto *d = reinterpret_cast<uchar*>(pkt.data());
+            const quint16 total = quint16(pkt.size());
+            d[0] = quint8(MaNet2::HEADER_MAGIC & 0xFF); d[1] = quint8(MaNet2::HEADER_MAGIC >> 8);
+            d[2] = quint8(total & 0xFF); d[3] = quint8(total >> 8);
+            d[4] = quint8(MaNet2::Stream & 0xFF); d[5] = quint8(MaNet2::Stream >> 8);
+            const quint32 s = (*seq)++;
+            d[8]  = quint8(s & 0xFF);        d[9]  = quint8((s >> 8) & 0xFF);
+            d[10] = quint8((s >> 16) & 0xFF); d[11] = quint8(s >> 24);
+            d[12] = 127; d[13] = 0; d[14] = 0; d[15] = 1;
+            d[16] = 127; d[17] = 0; d[18] = 0; d[19] = 1;
+            std::memcpy(d + MaNet2::HEADER_SIZE, payload.constData(), payload.size());
+            console->writeDatagram(pkt, QHostAddress::LocalHost, MaNet2::DEFAULT_PORT);
+        });
+    }
+    QTimer::singleShot(3200, this, [this, console, annRx]{
+        if (!m_np2dManet) return;
+        const bool pass = m_np2dManet->state() == MaNet2Source::State::Subscribed &&
+                          m_np2dManet->heartbeats() >= 3 && m_np2dRxCount >= 40;
+        const QString result = tr("Ma-Net2[模拟] 结果: 状态=%1 请求=%2 应答=%3 心跳=%4 DMX帧=%5 订阅域数=%6 控台收到宣告=%7次")
+                      .arg(m_np2dManet->stateName())
+                      .arg(m_np2dManet->requestsReceived())
+                      .arg(m_np2dManet->responsesSent())
+                      .arg(m_np2dManet->heartbeats())
+                      .arg(m_np2dRxCount)
+                      .arg(m_np2dManet->subscribedUniverses().size())
+                      .arg(*annRx);
+        appendLog(result, pass ? "info" : "error");
+        // 无头验证: 同步输出到 Logger (stdout)
+        if (pass) LOG_INFO("[MaNet2Sim] " + result);
+        else      LOG_ERROR("[MaNet2Sim][FAIL] " + result);
+        m_np2dManet->stop();
+        m_np2dManet->deleteLater(); m_np2dManet = nullptr;
+        console->close();
+        console->deleteLater();
+    });
+}
+
 QWidget *ArtNetRecorderMainWindow::buildPageNpuToDmx() {
     auto *page = new QWidget();
     auto *root = new QVBoxLayout(page);
@@ -4959,7 +5474,9 @@ QWidget *ArtNetRecorderMainWindow::buildPageNpuToDmx() {
                                "发送采用多线程绝对时刻同步模式: 收帧只更新各串口帧缓存, 23ms 定时器 (~43Hz) "
                                "统一提交目标时刻, 每口独立 worker 线程自旋到同一 QPC 时刻齐发 BREAK, "
                                "8 路偏差数十微秒级. "
-                               "BREAK/MAB 由发送器按 250000 8N2 标准自动处理."));
+                               "BREAK/MAB 由发送器按 250000 8N2 标准自动处理. "
+                               "「Ma-Net2 (真控台·假 NPU)」模式: 本机模拟 NPU 设备响应 grandMA2 控制台的 "
+                               "发现/连接/订阅/心跳握手 (UDP 8837), 并接收其推送的 DMX 流."));
     hint->setWordWrap(true);
     hint->setStyleSheet("color:#8fb3d9; font-size:12px;");
     root->addWidget(hint);
@@ -4969,25 +5486,51 @@ QWidget *ArtNetRecorderMainWindow::buildPageNpuToDmx() {
     cfg->setContentsMargins(0, 0, 0, 0);
     cfg->setSpacing(8);
 
-    // ---- 顶部: 监听 IP / 端口 / 输出选项 / 刷新 ----
+    // ---- 顶部: 协议模式 / 监听 IP / 端口 / 输出选项 / 刷新 ----
     auto *rowTop = new QHBoxLayout;
     rowTop->setContentsMargins(0, 0, 0, 0);
+    m_cmbNp2dProto = new QComboBox;
+    m_cmbNp2dProto->addItem(tr("简化 NPU (UDP 9999)"), 0);
+    m_cmbNp2dProto->addItem(tr("Ma-Net2 (真控台·假 NPU)"), 1);
+    m_cmbNp2dProto->setToolTip(tr("Ma-Net2 模式: 按社区逆向的 Ma-Net2 帧布局模拟 NPU 设备, "
+                                  "响应 grandMA2 控制台的发现/连接/订阅/心跳并接收其 DMX 推送 (默认端口 8837). "
+                                  "字节级布局未与真机校准, 握手报文 HEX 会打进日志便于对照抓包."));
     m_np2dListenIp = new QLineEdit("0.0.0.0"); m_np2dListenIp->setMinimumWidth(120);
     m_np2dListenPort = new QSpinBox; m_np2dListenPort->setRange(1, 65535);
     m_np2dListenPort->setValue(NpuProtocol::DEFAULT_PORT);
     m_np2dFeedOut   = new QCheckBox(tr("转换结果 → 实时输出页"));
     m_np2dFeedOut->setChecked(true);
+    m_np2dFeedIn    = new QCheckBox(tr("接收数据 → 实时输入页"));
+    m_np2dFeedIn->setChecked(true);
+    m_np2dFeedIn->setToolTip(tr("勾选后, 收到的 NPU/Ma-Net2 DMX 帧 (按原始 Universe) 会同步写入实时输入页, 未匹配串口段的帧也可见"));
+    m_np2dLogRx = new QCheckBox(tr("记录入包"));
+    m_np2dLogRx->setToolTip(tr("把监听端口收到的每个 UDP 包原始 HEX 写入日志 (限流 30 行/秒),\n"
+                               "用于确认控台是否真的在推送 (控台须在其 NPU 设置中登记本机 IP)"));
+    if (qEnvironmentVariableIntValue("ARTNET_UI_NPU_LOGALL") == 1)
+        m_np2dLogRx->setChecked(true);   // 自动化冒烟测试钩子
     auto *btnRefresh = new QPushButton(tr("刷新端口"));
     btnRefresh->setProperty("action", "tool");
+    rowTop->addWidget(new QLabel(tr("协议:")));
+    rowTop->addWidget(m_cmbNp2dProto);
     rowTop->addWidget(new QLabel(tr("监听 IP:")));
     rowTop->addWidget(m_np2dListenIp);
     rowTop->addWidget(new QLabel(tr("监听 UDP 端口:")));
     rowTop->addWidget(m_np2dListenPort);
     rowTop->addSpacing(18);
     rowTop->addWidget(m_np2dFeedOut);
+    rowTop->addSpacing(12);
+    rowTop->addWidget(m_np2dFeedIn);
     rowTop->addStretch();
+    rowTop->addWidget(m_np2dLogRx);
     rowTop->addWidget(btnRefresh);
     cfg->addLayout(rowTop);
+
+    // 模式切换联动默认端口 (运行中禁止切换)
+    connect(m_cmbNp2dProto, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int){
+        if (m_np2dSource || m_np2dManet) return;
+        const bool manet = m_cmbNp2dProto && m_cmbNp2dProto->currentData().toInt() == 1;
+        m_np2dListenPort->setValue(manet ? MaNet2::DEFAULT_PORT : NpuProtocol::DEFAULT_PORT);
+    });
 
     // ---- 输出配置表: 8 行 (启用 / 串口 / 起始 Universe / 覆盖域数 / 已发帧数) ----
     auto *tbl = new QGridLayout;
@@ -5067,6 +5610,12 @@ QWidget *ArtNetRecorderMainWindow::buildPageNpuToDmx() {
     makeStat(tr("最近域"),       &m_lblNp2dLastUni,  st, 1, 0);
     makeStat(tr("CH1"),          &m_lblNp2dCh1,      st, 1, 1);
 
+    // Ma-Net2 握手状态行 (仅 Ma-Net2 模式刷新)
+    m_lblNp2dManetInfo = new QLabel(tr("简化模式无握手 (切到 Ma-Net2 模式查看)"));
+    m_lblNp2dManetInfo->setStyleSheet("color:#8fb3d9; font-size:12px; font-family:Consolas;");
+    m_lblNp2dManetInfo->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    st->addWidget(m_lblNp2dManetInfo, 2, 0, 1, 3);
+
     root->addWidget(createCard(tr("转换结果"), statBody), 0);
     root->addStretch();
 
@@ -5087,15 +5636,30 @@ QWidget *ArtNetRecorderMainWindow::buildPageNpuToDmx() {
         if (m_lblNp2dCh1)      m_lblNp2dCh1->setText(m_np2dLastDmx.size() >= 1
                                                         ? QString::number(uchar(m_np2dLastDmx.at(0)))
                                                         : "--");
+        if (m_lblNp2dManetInfo && m_np2dManet) {
+            QStringList uniStr;
+            const auto unis = m_np2dManet->subscribedUniverses();
+            for (quint16 u : unis) uniStr << QString::number(u);
+            m_lblNp2dManetInfo->setText(tr("Ma-Net2: %1 | 请求 %2 / 应答 %3 / 心跳 %4 | 订阅域 [%5]")
+                                            .arg(m_np2dManet->stateName())
+                                            .arg(m_np2dManet->requestsReceived())
+                                            .arg(m_np2dManet->responsesSent())
+                                            .arg(m_np2dManet->heartbeats())
+                                            .arg(uniStr.join(",")));
+        }
     });
 
     connect(btnRefresh, &QPushButton::clicked, this, [this]{ refreshNp2dPorts(); });
     connect(m_btnNp2dToggle, &QPushButton::clicked, this, [this]{
-        if (m_np2dSource) stopNpuToDmx();
+        if (m_np2dSource || m_np2dManet) stopNpuToDmx();
         else startNpuToDmx();
     });
 
     refreshNp2dPorts();
+
+    if (qEnvironmentVariableIntValue("ARTNET_UI_MANET2_SIM") == 1)
+        QTimer::singleShot(1200, this, [this]{ startManet2ConsoleSim(); });
+
     return page;
 }
 
@@ -5164,18 +5728,19 @@ QWidget *ArtNetRecorderMainWindow::buildPageDmxTest() {
     m_dmxBreakMode->addItem(tr("串口 Break（标准 DMX 接口）"));
     m_dmxBreakMode->addItem(tr("波特率模拟（普通 RS485）"));
     m_dmxBreakMode->addItem(tr("不发送 Break"));
-    m_dmxBreakMode->setToolTip(tr("普通 USB-RS485 芯片没有真 Break：选「波特率模拟」会先切到 57600 发送 1 个 0x00 产生约 156µs 低电平，再切回 250000 发送起始码与数据"));
+    m_dmxBreakMode->setToolTip(tr("普通 USB-RS485 芯片没有真 Break：选「波特率模拟」会先切到 57600 发送 1 个 0x00 产生约 156µs 低电平，再切回 250000 发送起始码与数据。\n"
+                                  "Art-Net→DMX 桥接发送也统一跟随此处选择"));
+    connect(m_dmxBreakMode, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int){
+        if (m_brGroup.isRunning())
+            startArtToDmx();   // 桥接统一跟随测试页 Break 方式: 运行中切换则重启生效
+    });
     cfg->addWidget(new QLabel(tr("Break 方式:")), 2, 3);
     cfg->addWidget(m_dmxBreakMode, 2, 4);
 
-    // 接收帧格式 — 适配不同 USB-RS485 (部分芯片无真 Break, 会多发一个 0x00)
-    m_dmxRxFormat = new QComboBox;
-    m_dmxRxFormat->addItem(tr("513 字节（起始码 + 512 数据）"));
-    m_dmxRxFormat->addItem(tr("514 字节（起始码前多 1 字节）"));
-    m_dmxRxFormat->addItem(tr("512 字节（无起始码）"));
-    m_dmxRxFormat->setToolTip(tr("有帧数但通道值全为 0 时，依次尝试「514」或「512」；USB-RS485 芯片通常无法产生真正的 DMX Break"));
+    // 接收帧格式固定为标准 DMX512: 起始码 0x00 + 512 通道 = 513 字节
+    // (Break 只在发送端定义, 接收端一律 513, 不再提供可选格式)
     cfg->addWidget(new QLabel(tr("接收帧格式:")), 3, 0);
-    cfg->addWidget(m_dmxRxFormat, 3, 1, 1, 2);
+    cfg->addWidget(new QLabel(tr("513 字节（起始码 + 512 数据）")), 3, 1, 1, 2);
 
     // 数据送入实时监视页 — 在实时输入/输出页可直接看到 512 通道数值
     m_dmxFeedOut = new QCheckBox(tr("发送数据 → 实时输出页（域 0）"));
@@ -5204,6 +5769,12 @@ QWidget *ArtNetRecorderMainWindow::buildPageDmxTest() {
     rowBtns->addWidget(m_lblDmxState);
     rowBtns->addStretch();
     cfg->addLayout(rowBtns, 5, 0, 1, 5);
+
+    // e2e 钩子: 仅当环境变量置 1 时自动开始发送/接收测试 (正常启动不受影响)
+    if (qEnvironmentVariableIntValue("ARTNET_UI_DMXTX_AUTOSTART") == 1)
+        QTimer::singleShot(900, this, [this]{ startDmxTestTx(); });
+    if (qEnvironmentVariableIntValue("ARTNET_UI_DMCRX_AUTOSTART") == 1)
+        QTimer::singleShot(900, this, [this]{ startDmxRxTest(); });
 
     cfg->setColumnStretch(4, 1);
     root->addWidget(createCard(tr("端口与发送参数"), cfgBody), 0);

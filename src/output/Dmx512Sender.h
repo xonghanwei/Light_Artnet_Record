@@ -66,6 +66,16 @@ public:
     bool sendFrameAsync(const QByteArray &channels);
 
     /**
+     * @brief 设置 BREAK 生成方式 (与 DMX512 测试页语义一致, 对 sendFrameAsync 生效)
+     *  0 = 硬件 Break (EscapeCommFunction SETBREAK, 失败自动降级软件模拟)
+     *  1 = 0x00 字节法 (切 57600 发 1 字节 0x00 模拟 BREAK, 停止位即 MAB)
+     *  2 = 无 Break (直接发起始码 + 数据)
+     * 部分 USB-485 适配器对 SETBREAK 支持不佳 (调用成功但线上无 break),
+     * 灯具收不到帧同步; 此时应改用与测试页一致的模式。
+     */
+    void setBreakMode(int mode);
+
+    /**
      * @brief 以读+写模式打开串口 (RDM 半双工: 同一端口发请求、收应答)
      */
     bool openRdm(const QString &portName, qint32 baudRate = 250000);
@@ -115,8 +125,10 @@ private:
     // 返回 false 仅当软件回退路径写入失败
     bool sendBreakLocked(int breakUs = 100);
 
-    // 一帧传输时长 (µs): BREAK 100 + MAB 15 + 513 字节 × 40µs/字节 ≈ 20635
-    static constexpr qint64 kFrameUs = 20700;
+    // 一帧传输时长 (µs): BREAK 100 + MAB 15 + 513 字节 × 44µs/字节 ≈ 22687
+    // (250000 波特 8N2 = 每字节 11 bit: 1 起始 + 8 数据 + 2 停止;
+    //  按 8N1 的 40µs/字节算会早放行 2ms, SETBREAK 打进上一帧尾部 → 接收器收不到完整帧)
+    static constexpr qint64 kFrameUs = 22700;
 
     QSerialPort *m_serial = nullptr;
     QString m_portName;
@@ -125,6 +137,8 @@ private:
     bool m_hwBreakFailed = false;  // 硬件 BREAK 探测失败后置位, 后续直接走软件回退 (open 成功时重置)
     QElapsedTimer m_txClock;       // 单调时钟, open 成功时启动 (sendFrameAsync 忙判定用)
     qint64 m_lastFrameStartUs = -1; // 最近一次异步帧入队时刻 (µs); -1 = 无
+    int  m_breakMode = 0;          // BREAK 生成方式, 见 setBreakMode
+    qint32 m_baudRate = 250000;    // open 时的波特率 (0x00 字节法切速后恢复用)
 };
 
 // ============================================================
@@ -150,7 +164,8 @@ public:
      * @brief 为每个端口名启动一个 worker 线程 (空名 = 空闲槽位, 线程直接退出)
      * @return 打开失败的端口名列表 (空 = 全部成功); 已有运行中的组会先 stop
      */
-    QStringList start(const QStringList &portNames, qint32 baudRate = 250000);
+    QStringList start(const QStringList &portNames, qint32 baudRate = 250000,
+                      int breakMode = 0);
 
     /// 停止全部 worker 并关闭串口 (可重复调用)
     void stop();

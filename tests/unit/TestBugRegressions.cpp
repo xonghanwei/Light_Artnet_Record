@@ -208,11 +208,10 @@ private slots:
 
     // ============================================================
     // Bug #6: ArtDMX 测试包 length 字段只设 1 字节
-    // 根因: pkt[16] = 512 & 0xFF 只设了低字节 = 0
-    //       高字节 pkt[17] 是默认 0
-    //       receiver 解析 quint16 length = (0<<8)|0 = 0
+    // 根因: 只写了 pkt[17] = 512 & 0xFF = 0, 高字节 pkt[16] 默认 0
+    //       receiver 解析 quint16 length = 0
     //       导致 frame.length 判定失败 → 丢弃所有包
-    // 修复: pkt[16] = 512 & 0xFF; pkt[17] = (512 >> 8) & 0xFF;
+    // 修复: length 为大端 quint16, pkt[16] = (512 >> 8) & 0xFF; pkt[17] = 512 & 0xFF;
     // 验证: 构造 ArtDMX 包 → QUdpSocket 发送 → ArtNetReceiver 解析出 length=512
     // ============================================================
     void test_bug06_artDmxPacketLengthTwoBytes() {
@@ -225,19 +224,19 @@ private slots:
         QUdpSocket sender;
         sender.bind();
 
-        QByteArray pkt(530, 0);
+        QByteArray pkt(531, 0);   // 18 字节头 + 起始码 + 512 通道
         std::memcpy(pkt.data(), "Art-Net\0", 8);
         pkt[8] = 0x00; pkt[9] = 0x50;     // OpCode ArtDMX
         pkt[10] = 14;                      // ProtVer
         pkt[12] = 1;                       // Sequence
         pkt[14] = 0; pkt[15] = 0;          // Universe (LE)
 
-        // 关键: length 是 LE quint16, 必须设两个字节!
-        pkt[16] = quint8(512 & 0xFF);       // 低字节 = 0
-        pkt[17] = quint8((512 >> 8) & 0xFF); // 高字节 = 2
+        // 关键: length 是 Art-Net 规范的大端 quint16, 必须设两个字节!
+        pkt[16] = quint8((512 >> 8) & 0xFF); // 高字节 = 2
+        pkt[17] = quint8(512 & 0xFF);        // 低字节 = 0
 
-        // DMX 数据: 通道 0 = 88
-        pkt[18] = 88;
+        // DMX 数据: [18]=起始码(0), 通道 0 = 88 在 [19]
+        pkt[19] = 88;
 
         sender.writeDatagram(pkt, QHostAddress("127.0.0.1"), 27401);
 

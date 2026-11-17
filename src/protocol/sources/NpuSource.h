@@ -37,6 +37,9 @@ public:
     bool isRunning() const override { return m_running; }
     
     void setFilterUniverses(const QList<quint16> &universes) override;
+
+    // 诊断: 把每个收到的 UDP 包原始 HEX 写日志 (限流 30 行/秒), 用于确认控台是否真的在推送
+    void setLogRawPackets(bool on);
     
     quint64 framesReceived() const override { return m_dmxPackets; }
     
@@ -55,6 +58,10 @@ private:
     quint64 m_totalPackets = 0;
     quint64 m_dmxPackets = 0;
     quint64 m_otherPackets = 0;
+
+    bool    m_logRaw = false;      // setLogRawPackets 开关
+    qint64  m_logWinMs = 0;        // 限流窗口起始
+    int     m_logThisSec = 0;      // 当前秒已打印行数
 };
 
 #endif // NPU_SOURCE_H

@@ -13,21 +13,31 @@
 // ArtNet ArtDMX 包结构 (用于发包)
 struct ArtNetDmxTxPacket {
     char     id[8] = {'A','r','t','-','N','e','t','\0'};
-    uint16_t opCode = 0x5000;           // ArtDMX
-    uint16_t protocolVersion = 0x000E;  // 14
+    uint16_t opCode = 0x5000;           // ArtDMX (小端, 规范如此)
+    uint8_t  protVerHi = 0x00;          // 协议版本 (大端 0x000E = V1.4)
+    uint8_t  protVerLo = 0x0E;
     uint8_t  sequence = 0;
     uint8_t  physical = 0;
-    uint16_t universe = 0;              // NetSubUni (小端序)
-    uint16_t length = ArtNet::DMX_CHANNEL_COUNT;
-    uint8_t  dmxData[512] = {0};
-    
+    uint8_t  subUni = 0;                // d[14]: Universe 低 4 bit
+    uint8_t  netSubNet = 0;             // d[15]: Net<<4 | SubNet
+    uint8_t  lengthHi = 0x02;           // DMX 长度 (大端, 默认 512)
+    uint8_t  lengthLo = 0x00;
+    uint8_t  startCode = 0x00;          // d[18]: DMX 起始码 (0x00=DMX512, 规范要求)
+    uint8_t  dmxData[512] = {0};        // d[19..]: 通道数据
+
     void setUniverse(uint16_t u) {
-        // ArtNet 里 universe 是小端序存的
-        universe = (uint16_t((u >> 8) & 0x7F) << 8) | uint16_t(u & 0xFF);
+        // Art-Net V1.4 打包: d[14]=SubUni, d[15]=Net<<4|SubNet
+        const uint8_t sub  = uint8_t(u & 0x0F);
+        const uint8_t snet = uint8_t((u >> 4) & 0x0F);
+        const uint8_t net  = uint8_t((u >> 8) & 0x7F);
+        subUni    = sub;
+        netSubNet = uint8_t((net << 4) | snet);
     }
-    
+
     void setDmx(const uint8_t *data, int len = ArtNet::DMX_CHANNEL_COUNT) {
         if (len > ArtNet::DMX_CHANNEL_COUNT) len = ArtNet::DMX_CHANNEL_COUNT;
+        lengthHi = uint8_t((len >> 8) & 0xFF);
+        lengthLo = uint8_t(len & 0xFF);
         std::memcpy(dmxData, data, len);
     }
 };

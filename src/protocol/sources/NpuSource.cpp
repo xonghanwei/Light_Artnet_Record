@@ -74,9 +74,30 @@ void NpuSource::onReadyRead() {
     }
 }
 
+void NpuSource::setLogRawPackets(bool on) {
+    m_logRaw = on;
+    m_logWinMs = 0;
+    m_logThisSec = 0;
+}
+
 void NpuSource::processDatagram(const QNetworkDatagram &datagram) {
     QByteArray data = datagram.data();
     m_totalPackets++;
+
+    if (m_logRaw) {
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        if (nowMs - m_logWinMs >= 1000) { m_logWinMs = nowMs; m_logThisSec = 0; }
+        if (m_logThisSec < 30) {
+            ++m_logThisSec;
+            const int hxLen = qMin(data.size(), 20);
+            LOG_INFO(QString("[NPU入包] %1B ← %2:%3 | %4%5")
+                .arg(data.size())
+                .arg(datagram.senderAddress().toString())
+                .arg(datagram.senderPort())
+                .arg(QString(data.left(hxLen).toHex(' ')).toUpper())
+                .arg(data.size() > hxLen ? " ..." : ""));
+        }
+    }
     
     // NPU 最小包: [2B length] + [1B cmd] + ...
     if (data.size() < 3) return;

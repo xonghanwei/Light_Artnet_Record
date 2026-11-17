@@ -46,7 +46,10 @@ Dmx512Sender::~Dmx512Sender() {
 }
 
 bool Dmx512Sender::open(const QString &portName, qint32 baudRate) {
-    return openInternal(portName, baudRate, QIODevice::WriteOnly);
+    // 用 ReadWrite 打开: 部分 USB-RS485 适配器 (如 WCH) 的发送方向使能挂在 DTR/RTS 上,
+    // WriteOnly 打开时 Qt 不拉高 DTR/RTS, 收发芯片不使能, 线上发不出数据 (回环收不到)。
+    // 与 DMX512 测试页/独立回环工具一致, 均以读写打开, 实测可正常发送。
+    return openInternal(portName, baudRate, QIODevice::ReadWrite);
 }
 
 bool Dmx512Sender::openRdm(const QString &portName, qint32 baudRate) {
@@ -61,6 +64,7 @@ bool Dmx512Sender::openInternal(const QString &portName, qint32 baudRate, QIODev
     bool closedPrev = false;
     {
         QMutexLocker locker(&m_mutex);
+        m_baudRate = baudRate;   // 0x00 字节法 BREAK 切速后恢复用
 
         if (isOpen()) {
             if (m_portName == portName && m_serial->openMode() == mode) return true;
@@ -248,6 +252,10 @@ bool Dmx512Sender::sendFrame(const QByteArray &channels) {
     return true;
 }
 
+void Dmx512Sender::setBreakMode(int mode) {
+    m_breakMode = mode;
+}
+
 bool Dmx512Sender::sendFrameAsync(const QByteArray &channels) {
     QMutexLocker locker(&m_mutex);
 
@@ -261,7 +269,25 @@ bool Dmx512Sender::sendFrameAsync(const QByteArray &channels) {
 
     QByteArray frame = buildDmxFrame(channels);
 
-    if (!sendBreakLocked()) return false;
+    // BREAK 生成方式与 DMX 测试页一致 (setBreakMode): 部分 USB-485 适配器对
+    // 硬件 SETBREAK 支持不佳 (调用返回成功但线上无 break), 灯具无法帧同步
+    if (m_breakMode == 0) {
+        if (!sendBreakLocked()) return false;
+    } else if (m_breakMode == 1) {
+        // 0x00 字节法: 57600 下发 1 字节 0x00 (9 个低电平位 ≈ 156µs) 模拟 BREAK,
+        // 其停止位即 MAB; 随后切回原波特率完整发送 513 字节
+        const bool ok = m_serial->setBaudRate(57600)
+                        && m_serial->write(QByteArray(1, char(0x00))) == 1
+                        && m_serial->flush();
+        preciseDelayUs(250);
+        m_serial->setBaudRate(m_baudRate);
+        preciseDelayUs(30);
+        if (!ok) {
+            LOG_WARN(QString("DMX512 软件 BREAK 写入失败: %1").arg(m_serial->errorString()));
+            return false;
+        }
+    }
+    // m_breakMode == 2: 无 Break, 直接发起始码 + 数据
 
     const qint64 written = m_serial->write(frame);
     if (written != frame.size()) {
@@ -269,7 +295,13 @@ bool Dmx512Sender::sendFrameAsync(const QByteArray &channels) {
         return false;
     }
 
-    // 不 flush: 字节留在驱动队列由硬件异步发出, 本调用立即返回
+    // flush 必须: worker 线程没有事件循环, QSerialPort 写引擎积压的字节
+    // 不会自行推给驱动, 不 flush 时字节可能永远停留在用户态缓冲 (线上无输出);
+    // 驱动队列内的字节仍由硬件异步发出, 本调用只等"字节移交驱动"不等"字节上线"
+    if (!m_serial->flush()) {
+        LOG_WARN(QString("DMX512 异步 flush 失败: %1").arg(m_serial->errorString()));
+        return false;
+    }
     m_lastFrameStartUs = nowUs;
     m_framesSent++;
     return true;
@@ -335,6 +367,7 @@ QStringList Dmx512Sender::availablePorts() {
 // DmxSyncGroup — 多端口 BREAK 绝对时刻同步发送组
 // ============================================================
 #include <QThread>
+#include <QTimer>
 #include <QWaitCondition>
 #include <atomic>
 
@@ -342,8 +375,8 @@ QStringList Dmx512Sender::availablePorts() {
 // 打开/写入均发生在 run() 内), GUI 线程只通过原子标志与互斥暂存区交互
 class DmxSyncGroup::Impl : public QThread {
 public:
-    Impl(const QString &portName, qint32 baudRate)
-        : m_portName(portName), m_baudRate(baudRate) {}
+    Impl(const QString &portName, qint32 baudRate, int breakMode)
+        : m_portName(portName), m_baudRate(baudRate), m_breakMode(breakMode) {}
 
     // 协调者调用: 暂存帧与绝对目标时刻, 唤醒线程
     void stage(const QByteArray &frame, quint64 targetUs) {
@@ -354,9 +387,13 @@ public:
         m_cond.wakeAll();
     }
     void requestQuit() {
-        QMutexLocker locker(&m_mtx);
-        m_quit = true;
-        m_cond.wakeAll();
+        {
+            QMutexLocker locker(&m_mtx);
+            m_quit = true;
+            m_cond.wakeAll();
+        }
+        // 事件循环模型: 唤醒后由 poll 定时器在下一拍调用 quit() 退出 exec()
+        QMetaObject::invokeMethod(this, [this]{ quit(); }, Qt::QueuedConnection);
     }
     bool ready() const { return m_ready.load(); }        // 打开流程已结束 (成功或失败)
     bool opened() const { return m_opened.load(); }
@@ -364,41 +401,47 @@ public:
 
 protected:
     void run() override {
-#ifdef Q_OS_WIN
-        // 提高优先级: 降低调度抢占抖动, 保证各线程自旋到点后及时进入 BREAK
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-#endif
         if (m_portName.isEmpty()) { m_ready = true; return; }   // 空闲槽位
 
-        Dmx512Sender sender;
-        m_opened = sender.open(m_portName, m_baudRate);
+        // sender 用堆分配并归属本线程, 配合下方 exec() 事件循环:
+        // Windows 下 QSerialPort 的发送完成依赖线程事件分发器
+        // (QWinOverlappedIoNotifier), 裸线程无事件循环时 write+flush 虽返回成功
+        // 但字节不会真正提交到驱动 (线上无输出)。事件循环让写完成得以处理。
+        Dmx512Sender *sender = new Dmx512Sender();
+        sender->setBreakMode(m_breakMode);
+        m_opened = sender->open(m_portName, m_baudRate);
         m_ready = true;
-        if (!m_opened) return;
+        if (!m_opened) { delete sender; return; }
 
         quint64 seen = 0;
-        for (;;) {
+        QTimer poll;
+        poll.setTimerType(Qt::PreciseTimer);
+        poll.setInterval(1);   // 1ms 轮询: 有新帧则发送, sendFrameAsync 自带帧间隔节流
+        QObject::connect(&poll, &QTimer::timeout, [this, sender, &seen]() {
+            if (m_quit) { quit(); return; }
             QByteArray frame;
-            quint64 target = 0;
             {
                 QMutexLocker locker(&m_mtx);
-                while (!m_quit && m_gen == seen)
-                    m_cond.wait(&m_mtx);
-                if (m_quit) break;
+                if (m_gen == seen) return;   // 无新帧
                 seen = m_gen;
                 frame = m_frame;
-                target = m_targetUs;
             }
-            // 自旋等待绝对时刻: 线程唤醒延迟被 commit 的提前量吸收,
-            // 到点后全部线程在同一 QPC 刻度附近进入 BREAK (偏差数十微秒级)
-            while (DmxSyncGroup::nowUs() < target) {}
-            if (sender.sendFrameAsync(frame))
+            if (sender->sendFrameAsync(frame))
                 m_sent.fetch_add(1, std::memory_order_relaxed);
-        }
+        });
+        poll.start();
+
+        exec();   // 事件循环: 保证 QSerialPort 字节真正上线
+
+        poll.stop();
+        sender->close();
+        delete sender;
     }
 
 private:
     QString m_portName;
     qint32 m_baudRate;
+    int m_breakMode;
     QMutex m_mtx;
     QWaitCondition m_cond;
     QByteArray m_frame;
@@ -410,12 +453,12 @@ private:
     std::atomic<quint64> m_sent{0};
 };
 
-QStringList DmxSyncGroup::start(const QStringList &portNames, qint32 baudRate) {
+QStringList DmxSyncGroup::start(const QStringList &portNames, qint32 baudRate, int breakMode) {
     stop();
     QStringList failed;
     m_workers.reserve(int(portNames.size()));
     for (const QString &name : portNames) {
-        auto *w = new Impl(name, baudRate);
+        auto *w = new Impl(name, baudRate, breakMode);
         w->start();
         m_workers.append(w);
     }

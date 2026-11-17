@@ -281,6 +281,7 @@ private:
     QString uiConfigPath() const;
     void loadUiConfig();
     void saveUiConfig();
+    void closeEvent(QCloseEvent *ev) override;   // 关窗时自动保存配置
 
     // 时间码源页右侧"实时时间码显示"大数字
     QLabel *m_lblClockBigTs    = nullptr;
@@ -452,8 +453,7 @@ private:
     QComboBox   *m_dmxRxPort     = nullptr;
     QSpinBox    *m_dmxFrameRate  = nullptr;
     QComboBox   *m_dmxMode       = nullptr;   // 恒值 / 单通道扫描 / 逐通道走灯
-    QComboBox   *m_dmxRxFormat   = nullptr;   // 接收帧格式 (适配不同 USB-RS485)
-    QComboBox   *m_dmxBreakMode  = nullptr;   // Break 方式: 串口Break / 波特率模拟 / 无
+    QComboBox   *m_dmxBreakMode  = nullptr;   // Break 方式: 串口Break / 波特率模拟 / 无 (仅发送端)
     QSpinBox    *m_dmxChannel    = nullptr;   // 1-512
     QSpinBox    *m_dmxLevel      = nullptr;   // 0-255
     QSpinBox    *m_dmxStepMs     = nullptr;   // 走灯步进间隔
@@ -491,6 +491,7 @@ private:
     // ===== 页面: Art-Net → DMX512 转换测试 (最多 8 路串口输出) =====
     QWidget *buildPageArtToDmx();
     void refreshArtToDmxPorts();
+    void autoConfigBridgeRows();          // 自动把可用串口映射为 Universe 0..N-1 串口段
     void startArtToDmx();
     void stopArtToDmx();
     void onArtToDmxDatagram();
@@ -513,6 +514,7 @@ private:
     QLineEdit   *m_brListenIp   = nullptr;   // 绑定接收 Art-Net 包的本地 IP
     QSpinBox    *m_brListenPort  = nullptr;
     QCheckBox   *m_brFeedOut     = nullptr;   // 转换结果写入实时输出页
+    QCheckBox   *m_brFeedIn      = nullptr;   // 接收数据写入实时输入页
     QPushButton *m_btnBrToggle   = nullptr;
     QLabel      *m_lblBrState    = nullptr;
     QLabel      *m_lblBrRxFrames = nullptr;
@@ -529,6 +531,12 @@ private:
     quint64      m_brDropCount   = 0;
     qint64       m_brLastLatencyUs = 0;
     quint16      m_brLastUni     = 0;
+    QSet<quint16> m_brLoggedUnis;           // 已输出过解码日志的 Universe (每域仅一次)
+    QSet<quint16> m_brDropUnis;             // 已输出过"无匹配串口段"日志的 Universe (每域仅一次)
+    QCheckBox *m_brLogAllRx = nullptr;      // 记录所有入包原始 HEX (限流 30 行/秒)
+    qint64     m_brRxLogWinMs = 0;          // 入包日志限流窗口起始
+    int        m_brRxLogThisSec = 0;        // 当前秒已打印行数
+    int        m_brRxLogSuppressed = 0;     // 当前秒被限流抑制的行数
     QByteArray   m_brLastDmx;
 
     // ===== 页面: DMX512 → Art-Net 转换测试 (最多 8 路串口输入) =====
@@ -599,6 +607,8 @@ private:
     QLineEdit   *m_np2dListenIp   = nullptr;
     QSpinBox    *m_np2dListenPort = nullptr;
     QCheckBox   *m_np2dFeedOut    = nullptr;   // 转换结果写入实时输出页
+    QCheckBox   *m_np2dFeedIn     = nullptr;   // 接收数据写入实时输入页
+    QCheckBox   *m_np2dLogRx      = nullptr;   // 记录监听端口所有入包原始 HEX (诊断)
     QPushButton *m_btnNp2dToggle  = nullptr;
     QLabel      *m_lblNp2dState   = nullptr;
     QLabel      *m_lblNp2dRxFrames= nullptr;
@@ -606,7 +616,7 @@ private:
     QLabel      *m_lblNp2dDropped = nullptr;
     QLabel      *m_lblNp2dLastUni = nullptr;
     QLabel      *m_lblNp2dCh1     = nullptr;
-    NpuSource   *m_np2dSource     = nullptr;   // 复用生产 NPU 接收路径
+    NpuSource   *m_np2dSource     = nullptr;   // 复用生产 NPU 接收路径 (简化模式)
     QTimer      *m_np2dTickTimer  = nullptr;   // 23ms 统一发送节拍 (~43Hz)
     Np2dOutput     m_np2dOuts[kNp2dOuts];
     DmxSyncGroup   m_np2dGroup;                // 多线程绝对时刻同步发送组 (每口一个 worker)
@@ -614,6 +624,12 @@ private:
     quint64      m_np2dDropCount  = 0;
     quint16      m_np2dLastUni    = 0;
     QByteArray   m_np2dLastDmx;
+
+    // Ma-Net2 真控台模式: 作为"假 NPU"响应 MA2 握手并接收其 DMX 推送
+    QComboBox   *m_cmbNp2dProto   = nullptr;   // 模式: 简化 NPU / Ma-Net2
+    QLabel      *m_lblNp2dManetInfo = nullptr; // 握手/心跳/订阅/请求-应答统计
+    class MaNet2Source *m_np2dManet = nullptr;
+    void startManet2ConsoleSim();              // ARTNET_UI_MANET2_SIM 自测: 脚本化控制台序列
 
     // ===== 页面 3: 输入数据 (QTabWidget: ArtNet / DMX512 / NPU / RDM / ArtRecFile) =====
     QWidget *buildPageInputData();
@@ -727,45 +743,31 @@ private:
     int   m_dmxPacketCount  = 0;
     qint64 m_startWallUs    = 0;
 
-    // ===== 分组时间片任务调度器 =====
-    // 各测试页的周期发送/统计刷新不再各挂一个 QTimer, 统一由两个 master timer 驱动:
-    //   流组 5ms 精确时间片 (周期发送), 统计组 300ms (仅当前可见页)
-    // pageId 归属 QStackedWidget 页; 切页时离开页的流任务置 Paused, 回页恢复
-    enum { kPageAlways = -1, kPagePending = -2 };   // -1 总是运行 / -2 待解析页索引
+    // ===== 测试页周期任务 (每个任务独立 QTimer, 始终运行, 与当前页无关) =====
+    // 历史: 曾改为"分组时间片调度器 + 仅当前可见页执行", 导致切页后
+    //       周期发送/统计全部停摆 (实时输入/输出/回环异常), 已回退为独立定时器
     struct StreamTask {
-        enum State { Idle, Running, Paused, Finished };
-        State  state      = Idle;
-        int    periodMs   = 0;        // 任务自身周期 (如 25ms = 40fps)
-        qint64 deadlineMs = -1;       // -1 无限运行; >0 累计运行时长到达后自动结束
-        qint64 accMs      = 0;        // 距上次触发的累计毫秒
-        qint64 runMs      = 0;        // 累计运行毫秒 (deadlineMs 原子结束判定用)
-        int    pageId     = kPageAlways;
-        QWidget *page     = nullptr;  // 注册时页面尚未入栈, 首次 tick 延迟解析 pageId
+        QTimer *timer       = nullptr;  // 任务专属定时器 (start/stop 控制)
+        int    periodMs     = 0;        // 任务自身周期 (如 25ms = 40fps)
+        qint64 deadlineMs   = -1;       // -1 无限运行; >0 累计运行时长到达后自动结束
+        qint64 runMs        = 0;        // 累计运行毫秒 (deadlineMs 结束判定用)
         std::function<void()> onTick;
         std::function<void()> onFinished;
     };
     struct StatTask {
-        int pageId = kPageAlways;
-        QWidget *page = nullptr;
+        QTimer *timer = nullptr;        // 300ms 周期, 注册即启动
         std::function<void()> onTick;
     };
 
-    // 注册接口: page 传页面顶层 widget (构建期入栈前), nullptr = 总是运行
+    // 注册接口: page 参数已废弃 (保留签名兼容调用点), 任务始终运行
     int  addStreamTask(QWidget *page, std::function<void()> onTick,
                        qint64 deadlineMs = -1, std::function<void()> onFinished = nullptr);
     int  addStatTask(QWidget *page, std::function<void()> onTick);
-    void startStreamTask(int id, int periodMs);   // 置 Running, 按当前帧率重设周期并清零累计
-    void stopStreamTask(int id);                  // 置 Idle
-    void removeTasksOfPage(QWidget *page);        // 页销毁时移除其全部任务 (会使其余 id 失效, 慎用)
-    void onSchedStreamTick();                     // 流组 master tick
-    void onSchedStatTick();                       // 统计组 master tick
-    void onSchedPageChanged(int cur);             // 切页暂停/恢复流任务
+    void startStreamTask(int id, int periodMs);   // 启动专属定时器, 按当前帧率重设周期
+    void stopStreamTask(int id);                  // 停止专属定时器
 
     QVector<StreamTask> m_streamTasks;
     QVector<StatTask>   m_statTasks;
-    QTimer *m_schedStreamTimer = nullptr;         // 流组: 5ms Qt::PreciseTimer
-    QTimer *m_schedStatTimer   = nullptr;         // 统计组: 300ms
-    int     m_schedCurPage     = 0;               // 当前页索引 (切页暂停用)
 
     QTimer *m_uiTimer = nullptr;
     QLabel *m_lblTopClock = nullptr;

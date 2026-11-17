@@ -51,6 +51,24 @@ namespace ArtNet {
     inline quint8 universeNumber(quint16 universe) {
         return quint8(universe & 0x0F);
     }
+
+    // ArtDMX 包内 Universe 标准解码 (d 指向包头第 0 字节, 返回与 encodeUniverse 一致的线性值):
+    //   V1.4 及更早 (ProtVer<15): d[14]=SubUni, d[15]=Net<<4|SubNet
+    //   Art-Net3   (ProtVer>=15): d[14]=SubNet<<4|SubUni, d[15]=Net<<1 (7bit Net)
+    inline quint16 decodeUniverse(const quint8 *d) {
+        const quint16 prot = quint16((d[10] << 8) | d[11]);   // 协议版本为大端
+        quint8 sub = 0, snet = 0, net = 0;
+        if (prot >= 15) {
+            sub  = quint8(d[14] & 0x0F);
+            snet = quint8(d[14] >> 4);
+            net  = quint8((d[15] & 0x7F) >> 1);
+        } else {
+            sub  = quint8(d[14] & 0x0F);
+            snet = quint8(d[15] & 0x0F);
+            net  = quint8(d[15] >> 4);
+        }
+        return quint16((quint16(net) << 8) | (quint16(snet) << 4) | sub);
+    }
 }
 
 // 帧率定义

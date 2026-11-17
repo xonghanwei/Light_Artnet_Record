@@ -25,7 +25,7 @@
 static QByteArray makeArtNetDmxPacket(quint16 universe, quint8 sequence,
                                       const QByteArray &dmxData) {
     QByteArray packet;
-    packet.resize(18 + 512);
+    packet.resize(19 + 512);   // 18 头 + DMX 起始码 + 512 通道
     char *raw = packet.data();
 
     // ID: "Art-Net\0"
@@ -35,9 +35,9 @@ static QByteArray makeArtNetDmxPacket(quint16 universe, quint8 sequence,
     raw[8] = 0x00;
     raw[9] = 0x50;
 
-    // Protocol Version = 14, 小端
-    raw[10] = 14;
-    raw[11] = 0;
+    // Protocol Version = 14 (V1.4), 规范为大端
+    raw[10] = 0;
+    raw[11] = 14;
 
     // Sequence
     raw[12] = sequence;
@@ -45,19 +45,20 @@ static QByteArray makeArtNetDmxPacket(quint16 universe, quint8 sequence,
     // Physical
     raw[13] = 0;
 
-    // Universe (小端)
-    raw[14] = quint8(universe & 0xFF);
-    raw[15] = quint8((universe >> 8) & 0xFF);
+    // Universe 标准打包 (V1.4): d[14]=SubUni, d[15]=Net<<4|SubNet
+    raw[14] = quint8(universe & 0x0F);
+    raw[15] = quint8(((universe >> 8) & 0x7F) << 4) | quint8((universe >> 4) & 0x0F);
 
-    // Length (DMX 数据长度, 小端), 固定 512
+    // Length (DMX 数据长度, 规范为大端: d[16] 高字节), 固定 512
     int len = dmxData.isEmpty() ? 512 : qMin(dmxData.size(), 512);
-    raw[16] = quint8(len & 0xFF);
-    raw[17] = quint8((len >> 8) & 0xFF);
+    raw[16] = quint8((len >> 8) & 0xFF);
+    raw[17] = quint8(len & 0xFF);
 
-    // DMX 数据
-    std::memset(raw + 18, 0, 512);
+    // DMX 起始码 [18] (0x00=DMX512), 通道数据从 [19] 开始
+    raw[18] = 0;
+    std::memset(raw + 19, 0, 512);
     if (!dmxData.isEmpty()) {
-        std::memcpy(raw + 18, dmxData.constData(), len);
+        std::memcpy(raw + 19, dmxData.constData(), len);
     }
 
     return packet;
@@ -158,6 +159,30 @@ private slots:
         QCOMPARE(quint8(lf.dmxData[1]), quint8(128));
         QCOMPARE(quint8(lf.dmxData[10]), quint8(64));
         QCOMPARE(lf.sequence, quint32(1));
+
+        src.stop();
+    }
+
+    void test_artNet_receive_subnetDmx() {
+        // 回归: Universe 标准解码 (Net0/SubNet2/Uni0 = 线性 32, 旧小端拼接会错解为 512)
+        ArtNetSource src;
+        ConnectionParams p;
+        p.localPort = 16467;
+        QVERIFY(src.start(p));
+
+        QSignalSpy spy(&src, &IProtocolSource::frameReceived);
+        QVERIFY(spy.isValid());
+
+        QUdpSocket sender;
+        sender.bind();
+        quint16 testUniverse = ArtNet::encodeUniverse(0, 2, 0); // = 32
+        QByteArray packet = makeArtNetDmxPacket(testUniverse, 7, QByteArray(512, 0));
+        sender.writeDatagram(packet, QHostAddress("127.0.0.1"), 16467);
+
+        QVERIFY2(spy.wait(1000), "应收到 SubNet2 的 ArtDMX 包");
+        LightFrame lf = spy.takeFirst().at(0).value<LightFrame>();
+        QCOMPARE(lf.universe, quint16(32));
+        QCOMPARE(lf.universeRaw, quint8(0)); // 低 4 bit
 
         src.stop();
     }

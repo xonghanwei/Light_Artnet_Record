@@ -93,7 +93,7 @@ static quint16 freeUdpPort() {
 
 // 构造 ArtDMX 数据包 (opcode 0x5000, 长度小端) — 与 ArtNetReceiver 解析约定一致
 static QByteArray makeArtDmxPacket(quint16 portAddress, const QByteArray &data) {
-    QByteArray pkt(18 + data.size(), char(0));
+    QByteArray pkt(19 + data.size(), char(0));
     memcpy(pkt.data(), "Art-Net", 7);
     pkt[7] = 0;
     pkt[8] = 0x00; pkt[9] = 0x50;   // opcode 0x5000 小端
@@ -102,9 +102,10 @@ static QByteArray makeArtDmxPacket(quint16 portAddress, const QByteArray &data) 
     pkt[14] = quint8(portAddress & 0xFF);
     pkt[15] = quint8((portAddress >> 8) & 0xFF);
     const quint16 len = quint16(data.size());
-    pkt[16] = quint8(len & 0xFF);
-    pkt[17] = quint8((len >> 8) & 0xFF);
-    memcpy(pkt.data() + 18, data.constData(), data.size());
+    pkt[16] = quint8((len >> 8) & 0xFF);  // Length 大端: 高字节
+    pkt[17] = quint8(len & 0xFF);          // Length 大端: 低字节
+    pkt[18] = 0;                     // DMX 起始码
+    memcpy(pkt.data() + 19, data.constData(), data.size());
     return pkt;
 }
 
@@ -944,7 +945,7 @@ void TestSyncClockIntegration::test_internalTimer_multiUniverse_recorderEngine_p
     QVERIFY(sender.bind(QHostAddress("0.0.0.0"), quint16(0)));
 
     auto makeArtNetDmxPkt = [](quint16 portAddress, const QByteArray &data) -> QByteArray {
-        QByteArray pkt(18 + data.size(), char(0));
+        QByteArray pkt(19 + data.size(), char(0));   // 18 头 + 起始码 + 数据
         memcpy(pkt.data(), "Art-Net", 7);
         pkt[7] = 0;
         pkt[8] = 0x50; pkt[9] = 0x00;   // opcode 小端 0x5000 → ArtDMX
@@ -955,7 +956,7 @@ void TestSyncClockIntegration::test_internalTimer_multiUniverse_recorderEngine_p
         quint16 len = data.size();
         pkt[16] = quint8((len >> 8) & 0xFF);
         pkt[17] = quint8(len & 0xFF);
-        memcpy(pkt.data() + 18, data.constData(), data.size());
+        memcpy(pkt.data() + 19, data.constData(), data.size());   // [18]=起始码(0)
         return pkt;
     };
 
@@ -1279,7 +1280,7 @@ void TestSyncClockIntegration::test_recorderEngine_quadrupleFormatRoundTrip_time
     QVERIFY(sender.bind(QHostAddress("0.0.0.0"), quint16(0)));
 
     auto makeArtNetDmxPkt = [](quint16 portAddress, const QByteArray &data) -> QByteArray {
-        QByteArray pkt(18 + data.size(), char(0));
+        QByteArray pkt(19 + data.size(), char(0));   // 18 头 + 起始码 + 数据
         memcpy(pkt.data(), "Art-Net", 7);
         pkt[7] = 0;
         pkt[8] = 0x50; pkt[9] = 0x00;
@@ -1290,7 +1291,7 @@ void TestSyncClockIntegration::test_recorderEngine_quadrupleFormatRoundTrip_time
         quint16 len = data.size();
         pkt[16] = quint8((len >> 8) & 0xFF);
         pkt[17] = quint8(len & 0xFF);
-        memcpy(pkt.data() + 18, data.constData(), data.size());
+        memcpy(pkt.data() + 19, data.constData(), data.size());   // [18]=起始码(0)
         return pkt;
     };
 
@@ -1503,7 +1504,7 @@ void TestSyncClockIntegration::test_recorderEngine_artNetTimeCode_udpDmxPipeline
     QVERIFY(sender.bind(QHostAddress("0.0.0.0"), quint16(0)));
 
     auto makeArtNetDmxPkt = [](quint16 portAddress, const QByteArray &data) -> QByteArray {
-        QByteArray pkt(18 + data.size(), char(0));
+        QByteArray pkt(19 + data.size(), char(0));   // 18 头 + 起始码 + 数据
         memcpy(pkt.data(), "Art-Net", 7);
         pkt[7] = 0;
         pkt[8] = 0x00; pkt[9] = 0x50;
@@ -1512,9 +1513,9 @@ void TestSyncClockIntegration::test_recorderEngine_artNetTimeCode_udpDmxPipeline
         pkt[14] = quint8(portAddress & 0xFF);
         pkt[15] = quint8((portAddress >> 8) & 0xFF);
         const quint16 len = quint16(data.size());
-        pkt[16] = quint8(len & 0xFF);
-        pkt[17] = quint8((len >> 8) & 0xFF);
-        memcpy(pkt.data() + 18, data.constData(), data.size());
+        pkt[16] = quint8((len >> 8) & 0xFF);  // Length 大端: 高字节
+        pkt[17] = quint8(len & 0xFF);          // Length 大端: 低字节
+        memcpy(pkt.data() + 19, data.constData(), data.size());   // [18]=起始码(0)
         return pkt;
     };
 
@@ -2275,8 +2276,8 @@ void TestSyncClockIntegration::test_recorderEngine_syncTick_passthroughForwardsA
     const quint8 *d = reinterpret_cast<const quint8*>(pkt.constData());
     QCOMPARE(quint16(quint8(d[8]) | (quint16(quint8(d[9])) << 8)), quint16(0x5000));
     QCOMPARE(quint16(quint8(d[14]) | (quint16(quint8(d[15])) << 8)), cfg.universes.first());
-    QCOMPARE(quint16(quint8(d[16]) | (quint16(quint8(d[17])) << 8)), quint16(512));
-    QCOMPARE(pkt.mid(18, 512), dmx);
+    QCOMPARE(quint16((quint16(quint8(d[16])) << 8) | quint8(d[17])), quint16(512));  // Length 大端
+    QCOMPARE(pkt.mid(19, 512), dmx);   // [18]=起始码
 
     engine.stop();
     sender.close();
@@ -2760,7 +2761,7 @@ void TestSyncClockIntegration::test_recorderEngine_passthrough_perTargetUniverse
         QVERIFY(pkt.size() >= 18 + 512);
         const quint8 *d = reinterpret_cast<const quint8*>(pkt.constData());
         QCOMPARE(quint16(quint8(d[14]) | (quint16(quint8(d[15])) << 8)), uni1);
-        QCOMPARE(pkt.mid(18, 512), dmx1);
+        QCOMPARE(pkt.mid(19, 512), dmx1);
         QVERIFY2(!rxA.hasPendingDatagrams(), "目标 A 不应收到 universe 2 的包");
     }
 
@@ -2772,7 +2773,7 @@ void TestSyncClockIntegration::test_recorderEngine_passthrough_perTargetUniverse
         QVERIFY(pkt.size() >= 18 + 512);
         const quint8 *d = reinterpret_cast<const quint8*>(pkt.constData());
         QCOMPARE(quint16(quint8(d[14]) | (quint16(quint8(d[15])) << 8)), uni2);
-        QCOMPARE(pkt.mid(18, 512), dmx2);
+        QCOMPARE(pkt.mid(19, 512), dmx2);
         QVERIFY2(!rxB.hasPendingDatagrams(), "目标 B 不应收到 universe 1 的包");
     }
 
@@ -3707,7 +3708,7 @@ void TestSyncClockIntegration::test_recorderEngine_pauseStopsPassthrough_resumeF
     for (auto q : makeMtcQF(0, 0, 1, 0)) engine.injectMidiMtcQuarterFrame(q);
     QCOMPARE(spyFrame.count(), 1);
     QTRY_VERIFY_WITH_TIMEOUT(rx.hasPendingDatagrams(), 2000);
-    QCOMPARE(rx.receiveDatagram().data().mid(18, 512), dmxA);
+    QCOMPARE(rx.receiveDatagram().data().mid(19, 512), dmxA);
 
     // 暂停: 新 DMX=0x77 + tick → 既不落盘也不转发
     engine.pause();
@@ -3724,7 +3725,7 @@ void TestSyncClockIntegration::test_recorderEngine_pauseStopsPassthrough_resumeF
     for (auto q : makeMtcQF(0, 0, 3, 0)) engine.injectMidiMtcQuarterFrame(q);
     QCOMPARE(spyFrame.count(), 2);
     QTRY_VERIFY_WITH_TIMEOUT(rx.hasPendingDatagrams(), 2000);
-    QCOMPARE(rx.receiveDatagram().data().mid(18, 512), dmxB);
+    QCOMPARE(rx.receiveDatagram().data().mid(19, 512), dmxB);
 
     engine.stop();
     sender.close();
@@ -3836,7 +3837,7 @@ void TestSyncClockIntegration::test_recorderEngine_recordsConfiguredUniverses_fo
 
     // 转发: 目标 A 收到 uni1; 目标 B (filter uni2) 因 frameData 无 uni2 而收不到
     QTRY_VERIFY_WITH_TIMEOUT(rxA.hasPendingDatagrams(), 2000);
-    QCOMPARE(rxA.receiveDatagram().data().mid(18, 512), dmx1);
+    QCOMPARE(rxA.receiveDatagram().data().mid(19, 512), dmx1);
     QTest::qWait(200);
     QVERIFY2(!rxB.hasPendingDatagrams(), "未配置录制的 universe 不应被转发");
 

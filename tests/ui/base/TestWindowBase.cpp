@@ -11,6 +11,8 @@
 #include <QTimer>
 #include <QShowEvent>
 #include <QSplitter>
+#include <QRegularExpression>
+#include "core/Logger.h"
 
 #ifdef Q_OS_WIN
 #ifndef WIN32_LEAN_AND_MEAN
@@ -206,6 +208,13 @@ void TestWindowBase::appendLog(const QString &text, const QString &colorTag) {
                        .arg(ts, colorHex, text);
 
     m_logView->appendHtml(line);
+
+    // 黑匣子: UI 操作日志同步持久化到文件 (剥离 HTML 标签), 便于事后取证排查
+    QString plain = text;
+    plain.remove(QRegularExpression("<[^>]*>"));
+    if (colorTag == "error")     LOG_ERROR(plain);
+    else if (colorTag == "warn") LOG_WARN(plain);
+    else                         LOG_INFO(plain);
 }
 
 // ============================================================

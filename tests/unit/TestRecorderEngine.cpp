@@ -126,15 +126,15 @@ private slots:
 
         // 快速发 N 帧 (UDP 不保证顺序, 多发几个)
         for (int i = 0; i < 10; i++) {
-            QByteArray pkt(530, 0);
+            QByteArray pkt(531, 0);   // 18 字节头 + 起始码 + 512 通道
             std::memcpy(pkt.data(), "Art-Net\0", 8);
             pkt[8] = 0x00; pkt[9] = 0x50; pkt[10] = 14;
             pkt[12] = quint8(i + 1);
             pkt[14] = quint8(testUni & 0xFF);
             pkt[15] = quint8((testUni >> 8) & 0xFF);
-            pkt[16] = quint8(512 & 0xFF);
-            pkt[17] = quint8((512 >> 8) & 0xFF);
-            std::memcpy(pkt.data() + 18, dmx.constData(), 512);
+            pkt[16] = quint8((512 >> 8) & 0xFF);  // Length 大端: 高字节
+            pkt[17] = quint8(512 & 0xFF);          // Length 大端: 低字节
+            std::memcpy(pkt.data() + 19, dmx.constData(), 512);   // [18]=起始码
             sender.writeDatagram(pkt, QHostAddress("127.0.0.1"), 26674);
         }
 
@@ -197,15 +197,15 @@ private slots:
 
         // 发 uni0 (应被过滤) + uni1 (应被录)
         auto send = [&](quint16 u, quint8 v) {
-            QByteArray pkt(530, 0);
+            QByteArray pkt(531, 0);   // 18 字节头 + 起始码 + 512 通道
             std::memcpy(pkt.data(), "Art-Net\0", 8);
             pkt[8] = 0; pkt[9] = 0x50; pkt[10] = 14;
             pkt[14] = quint8(u & 0xFF);
             pkt[15] = quint8((u >> 8) & 0xFF);
-            pkt[16] = quint8(512 & 0xFF);
-            pkt[17] = quint8((512 >> 8) & 0xFF);
+            pkt[16] = quint8((512 >> 8) & 0xFF);  // Length 大端: 高字节
+            pkt[17] = quint8(512 & 0xFF);          // Length 大端: 低字节
             QByteArray d(512, v);
-            std::memcpy(pkt.data() + 18, d.constData(), 512);
+            std::memcpy(pkt.data() + 19, d.constData(), 512);     // [18]=起始码
             sender.writeDatagram(pkt, QHostAddress("127.0.0.1"), 26675);
         };
         for (int i = 0; i < 10; i++) {

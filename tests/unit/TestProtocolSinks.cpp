@@ -25,14 +25,18 @@
 #pragma pack(push, 1)
 struct ArtNetDmxRxPacket {
     char     id[8];           // "Art-Net\0"
-    quint16  opCode;          // 0x5000 (小端)
-    quint16  protocolVersion; // 14 (小端)
+    quint16  opCode;          // 0x5000 (小端, 规范如此)
+    quint8   protVerHi;       // 协议版本 (大端 0x00)
+    quint8   protVerLo;       // 0x0E = V1.4
     quint8   sequence;
     quint8   physical;
-    quint16  universe;        // 小端
-    quint16  length;          // DMX 长度 (小端)
-    quint8   dmxData[512];
-}; // 总计 530 bytes
+    quint8   subUni;          // d[14]: Universe 低 4 bit
+    quint8   netSubNet;       // d[15]: Net<<4 | SubNet
+    quint8   lengthHi;        // DMX 长度 (大端)
+    quint8   lengthLo;
+    quint8   startCode;       // d[18]: DMX 起始码 (0x00)
+    quint8   dmxData[512];    // d[19..]: 通道数据
+}; // 总计 531 bytes
 #pragma pack(pop)
 
 #pragma pack(push, 1)
@@ -132,11 +136,13 @@ private slots:
         QVERIFY2(parseArtNetPacket(dgrams.first().data(), pkt), "应解析出 ArtDMX 包");
 
         QCOMPARE(pkt.opCode, quint16(0x5000));
-        QCOMPARE(pkt.protocolVersion, quint16(14));
-        QCOMPARE(pkt.length, quint16(512));
+        QCOMPARE(quint16((pkt.protVerHi << 8) | pkt.protVerLo), quint16(14));
+        QCOMPARE(quint16((pkt.lengthHi << 8) | pkt.lengthLo), quint16(512));
 
-        // Universe 小端还原
-        quint16 pktUniverse = quint16(pkt.universe & 0xFF) | (quint16(pkt.universe >> 8) << 8);
+        // Universe 标准还原: Net<<8 | SubNet<<4 | SubUni
+        quint16 pktUniverse = quint16((pkt.netSubNet >> 4) << 8)
+                            | quint16((pkt.netSubNet & 0x0F) << 4)
+                            | quint16(pkt.subUni);
         QCOMPARE(pktUniverse, testUniverse);
 
         QCOMPARE(pkt.dmxData[0], quint8(255));

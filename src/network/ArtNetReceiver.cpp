@@ -136,15 +136,18 @@ void ArtNetReceiver::processPacket(const QNetworkDatagram &datagram) {
             ArtNetDmxFrame frame;
             frame.sequence = quint8(raw[12]);
             frame.physical = quint8(raw[13]);
-            frame.universe = quint16(quint8(raw[15]) << 8) | quint8(raw[14]);
-            frame.length = quint16(quint8(raw[17]) << 8) | quint8(raw[16]);
+            // Universe: 标准 Net/SubNet/SubUni 解码 (线性值, 与 ArtNet::encodeUniverse 一致)
+            frame.universe = ArtNet::decodeUniverse(reinterpret_cast<const quint8*>(raw));
+            // Length 为 Art-Net 规范的大端字段 (d[16] 高字节, d[17] 低字节)
+            frame.length = quint16(quint8(raw[16]) << 8) | quint8(raw[17]);
             frame.receiveTimeUs = QDateTime::currentMSecsSinceEpoch() * 1000;
             
             // 检查 Universe 过滤
             if (isUniverseFiltered(frame.universe)) break;
             
-            // 读取 DMX 数据
-            int dmxOffset = 18;
+            // 读取 DMX 数据: [18] 是 DMX 起始码 (0x00), 通道数据从 [19] 开始
+            // (与桥接/测试页解码一致; 若从 18 取会把起始码当成通道 1, 全部通道右移 1 位)
+            int dmxOffset = 19;
             int dmxLen = qMin(int(frame.length), int(ArtNet::DMX_CHANNEL_COUNT));
             dmxLen = qMin(dmxLen, packetData.size() - dmxOffset);
             
