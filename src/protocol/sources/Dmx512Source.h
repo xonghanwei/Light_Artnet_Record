@@ -5,6 +5,7 @@
 #include "../protocol/IProtocolSource.h"
 #include <QSerialPort>
 #include <QByteArray>
+#include <QElapsedTimer>
 
 /**
  * @brief DMX512 串口被动接收实现
@@ -52,7 +53,14 @@ private:
     
     quint64 m_framesReceived = 0;
     QByteArray m_readBuffer;
-    
+
+    // —— 帧头判定: 0x00 + 字节到达间隔 (DMX Break ≥88µs 原理) ——
+    // Qt 串口拿不到逐字节时间戳, 用 readyRead 块到达间隔近似:
+    // 帧内块间隔 ~2.8ms (USB 包), 帧间空闲 ~10.7ms (30fps 节拍 − 22.6ms 帧时间)
+    bool          m_rxLocked       = false;  // 已按帧头 0x00 锁定 513 字节相位
+    qint64        m_rxLastChunkUs  = -1;     // 上一块到达时刻 (µs); -1 = 无
+    QElapsedTimer m_rxClock;                 // 块间隔微秒时钟 (start 时重启)
+
     // DMX512 一帧 = BREAK + MAB + Start Code(0x00) + 512 channel bytes
     // 串口层我们读到的已经是 channel bytes
 };

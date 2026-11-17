@@ -2105,6 +2105,10 @@ void ArtNetRecorderMainWindow::startDmxTestTx() {
     m_dmxTxBuf = QByteArray(512, 0);
     m_dmxRxAccum.clear();
     m_dmxRxRaw.clear();
+    m_dmxRxLocked = false;
+    m_dmxRxLastChunkUs = -1;
+    m_dmxRxLastGapUs = 0;
+    m_dmxRxClock.restart();
     m_dmxTxCount = 0; m_dmxRxCount = 0; m_dmxMismatch = 0; m_dmxTxBytes = 0;
     m_dmxIntervalUs = 0; m_dmxLastRxUs = 0;
     m_dmxScanCh = 0; m_dmxRamp = 0; m_dmxRampUp = true;
@@ -2201,6 +2205,10 @@ void ArtNetRecorderMainWindow::startDmxRxTest() {
     // 只统计接收, 清空本次计数
     m_dmxRxAccum.clear();
     m_dmxRxRaw.clear();
+    m_dmxRxLocked = false;
+    m_dmxRxLastChunkUs = -1;
+    m_dmxRxLastGapUs = 0;
+    m_dmxRxClock.restart();
     m_dmxTxCount = 0; m_dmxRxCount = 0; m_dmxMismatch = 0;
     m_dmxIntervalUs = 0; m_dmxLastRxUs = 0;
     m_dmxRxTestMode = true;
@@ -2333,11 +2341,34 @@ void ArtNetRecorderMainWindow::writeDmxTestFrame() {
 void ArtNetRecorderMainWindow::onDmxTestRxData() {
     if (!m_dmxRxSerial) return;
     const QByteArray chunk = m_dmxRxSerial->readAll();
-    m_dmxRxAccum.append(chunk);
-    if (!chunk.isEmpty()) {
-        m_dmxRxRaw.append(chunk);
-        if (m_dmxRxRaw.size() > 64) m_dmxRxRaw = m_dmxRxRaw.right(64);
+    if (chunk.isEmpty()) return;
+
+    // ── 帧头判定 (按到达间隔识别 Break/帧边界) ──────────────────────────
+    // 原理: 0x00 字节本身分不清是起始码还是数据, 但 DMX 规定 Break ≥88µs + MAB,
+    // 且发送端按 30fps 节拍发帧 (帧上线 22.6ms, 帧间空闲 ~10.7ms):
+    // 帧头 0x00 与上一字节的到达间隔必然远大于帧内字节间隔 (44µs/字节,
+    // USB 分块后帧内块间隔 ~2.8ms)。
+    // Qt 串口拿不到逐字节时间戳, 用 readyRead 块到达间隔近似逐字节间隔:
+    // 块间隔 > 5ms (帧内 ~2.8ms, 帧间 ~10.7ms) 且块首字节为 0x00 → 判定帧头。
+    const qint64 chunkUs = m_dmxRxClock.isValid() ? m_dmxRxClock.nsecsElapsed() / 1000 : 0;
+    const qint64 gapUs = (m_dmxRxLastChunkUs < 0) ? 0 : chunkUs - m_dmxRxLastChunkUs;
+    m_dmxRxLastChunkUs = chunkUs;
+    m_dmxRxLastGapUs = gapUs;
+    constexpr qint64 kBreakGapUs = 5000;
+    const bool headEvent = gapUs > kBreakGapUs && static_cast<quint8>(chunk[0]) == 0x00;
+
+    m_dmxRxRaw.append(chunk);
+    if (m_dmxRxRaw.size() > 64) m_dmxRxRaw = m_dmxRxRaw.right(64);
+
+    if (!m_dmxRxLocked) {
+        // 未锁相: 丢弃一切非帧头字节, 只等"0x00 + 大间隔"事件重新锁定。
+        // 不再"丢 1 字节找 0x00"重同步 —— 数据含 0x00 时会永久锁死在数据内
+        // (14 通道偏移根因); 锁不上最多等下一帧边界 (~33ms), 不会错帧。
+        if (!headEvent) return;
+        m_dmxRxAccum.clear();
+        m_dmxRxLocked = true;
     }
+    m_dmxRxAccum.append(chunk);
 
     // 接收一律按标准 DMX512 帧: 起始码 0x00 + 512 通道 = 513 字节
     // (Break 只在发送端定义, 接收端不区分 break 方式)
@@ -2345,11 +2376,12 @@ void ArtNetRecorderMainWindow::onDmxTestRxData() {
 
     while (m_dmxRxAccum.size() >= frameLen) {
         const QByteArray frame = m_dmxRxAccum.left(frameLen);
-        // 起始码不符时只丢 1 字节重新同步, 避免整帧错位后一直错 (
-        // 无真正 Break 的 USB-RS485 常见多 1 个 0x00 或缺少起始码)
         if (dataOff > 0 && uchar(frame[dataOff - 1]) != 0x00) {
-            m_dmxRxAccum.remove(0, 1);
-            continue;
+            // 帧头不符 → 相位丢失 (丢字节/驱动粘包跨界): 清空回到未锁相,
+            // 等下一个"0x00 + 大间隔"帧头事件重锁, 绝不在数据 0x00 上凑合成帧
+            m_dmxRxAccum.clear();
+            m_dmxRxLocked = false;
+            break;
         }
         m_dmxRxAccum.remove(0, frameLen);
 
@@ -2371,9 +2403,11 @@ void ArtNetRecorderMainWindow::onDmxTestRxData() {
                 QString hex;
                 for (int i = 0; i < qMin(12, dmx.size()); ++i)
                     hex += QString(" %1").arg(static_cast<quint8>(dmx[i]), 2, 16, QChar('0')).toUpper();
-                LOG_INFO(QString("[DMX测试-Rx 黑匣子] port=%1 fps=%2 intervalUs=%3 hex=%4 ...")
+                LOG_INFO(QString("[DMX测试-Rx 黑匣子] port=%1 fps=%2 intervalUs=%3 locked=%4 lastGapUs=%5 hex=%6 ...")
                          .arg(m_dmxRxPort ? m_dmxRxPort->currentText() : QString("?"))
-                         .arg(winFrames).arg(m_dmxIntervalUs).arg(hex.trimmed()));
+                         .arg(winFrames).arg(m_dmxIntervalUs)
+                         .arg(m_dmxRxLocked ? 1 : 0).arg(m_dmxRxLastGapUs)
+                         .arg(hex.trimmed()));
                 winFrames = 0;
                 t.restart();
             }
@@ -2391,7 +2425,10 @@ void ArtNetRecorderMainWindow::onDmxTestRxData() {
     }
 
     // 防止异常数据无限累积
-    if (m_dmxRxAccum.size() > 4096) m_dmxRxAccum.clear();
+    if (m_dmxRxAccum.size() > 4096) {
+        m_dmxRxAccum.clear();
+        m_dmxRxLocked = false;
+    }
 }
 
 void ArtNetRecorderMainWindow::updateDmxTestStats() {

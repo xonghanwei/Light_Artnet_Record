@@ -42,6 +42,7 @@ class MediaPlayerPanel;
 #include <QGridLayout>
 #include <QFormLayout>
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QTimer>
 #include <QGroupBox>
 #include <QTabWidget>
@@ -483,6 +484,13 @@ private:
     quint64      m_dmxMismatch   = 0;
     qint64       m_dmxLastRxUs   = 0;
     qint64       m_dmxIntervalUs = 0;
+    // —— 帧头判定: 0x00 + 字节到达间隔 (DMX Break ≥88µs 原理) ——
+    // Qt 串口拿不到逐字节时间戳, 用 readyRead 块到达间隔近似:
+    // 帧内块间隔 ~2.8ms (USB 包), 帧间空闲 ~10.7ms (30fps 节拍 − 22.6ms 帧时间)
+    bool          m_dmxRxLocked    = false;  // 已按帧头 0x00 锁定 513 字节相位
+    qint64        m_dmxRxLastGapUs = 0;      // 最近一次块到达间隔 (µs, 黑匣子诊断)
+    qint64        m_dmxRxLastChunkUs = -1;   // 上一块到达时刻 (µs); -1 = 无
+    QElapsedTimer m_dmxRxClock;              // 块间隔微秒时钟 (接收测试启动时重启)
     qint64       m_dmxLastStepMs = 0;
     int          m_dmxScanCh     = 0;
     int          m_dmxRamp       = 0;

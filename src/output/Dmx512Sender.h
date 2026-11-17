@@ -128,6 +128,8 @@ private:
     // 一帧传输时长 (µs): BREAK 100 + MAB 15 + 513 字节 × 44µs/字节 ≈ 22687
     // (250000 波特 8N2 = 每字节 11 bit: 1 起始 + 8 数据 + 2 停止;
     //  按 8N1 的 40µs/字节算会早放行 2ms, SETBREAK 打进上一帧尾部 → 接收器收不到完整帧)
+    // 513 字节帧上线时间 = 513*11/250000 ≈ 22.6ms。发送端保持按帧时间节流;
+    // 帧边界识别全部交给接收端按"字节到达间隔"判定 (见 onDmxTestRxData)。
     static constexpr qint64 kFrameUs = 22700;
 
     QSerialPort *m_serial = nullptr;

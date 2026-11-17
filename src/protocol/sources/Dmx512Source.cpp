@@ -57,6 +57,10 @@ bool Dmx512Source::start(const ConnectionParams &params) {
 
     m_running = true;
     m_framesReceived = 0;
+    m_readBuffer.clear();
+    m_rxLocked = false;
+    m_rxLastChunkUs = -1;
+    m_rxClock.restart();
     m_filterUniverses = params.filterUniverses;
     m_filterEnabled = !params.filterUniverses.isEmpty();
     
@@ -93,38 +97,48 @@ void Dmx512Source::onReadyRead() {
 
 void Dmx512Source::processSerialData() {
     if (!m_serial) return;
-    
-    QByteArray incoming = m_serial->readAll();
+
+    const QByteArray incoming = m_serial->readAll();
+    if (incoming.isEmpty()) return;
+
+    // ── 帧头判定 (按到达间隔识别 Break/帧边界, 与 DMX512 测试页一致) ──────
+    // 0x00 字节本身分不清是起始码还是数据, 但 DMX 规定 Break ≥88µs + MAB,
+    // 且发送端按帧节拍发帧 (帧上线 22.6ms, 帧间有毫秒级空闲):
+    // 帧头 0x00 与上一字节的到达间隔必然远大于帧内字节间隔 (44µs/字节,
+    // USB 分块后帧内块间隔 ~2.8ms)。
+    // Qt 串口拿不到逐字节时间戳, 用 readyRead 块到达间隔近似逐字节间隔:
+    // 块间隔 > 5ms 且块首字节为 0x00 → 判定帧头。
+    const qint64 chunkUs = m_rxClock.isValid() ? m_rxClock.nsecsElapsed() / 1000 : 0;
+    const qint64 gapUs = (m_rxLastChunkUs < 0) ? 0 : chunkUs - m_rxLastChunkUs;
+    m_rxLastChunkUs = chunkUs;
+    constexpr qint64 kBreakGapUs = 5000;
+    const bool headEvent = gapUs > kBreakGapUs && quint8(incoming[0]) == 0x00;
+
+    if (!m_rxLocked) {
+        // 未锁相: 丢弃一切非帧头字节, 只等"0x00 + 大间隔"事件重新锁定。
+        // 不再"找 0x00 即对齐" —— 数据含 0x00 时会永久锁死在数据内
+        // (表现为固定 N 通道偏移); 锁不上最多等下一帧边界 (~33ms), 不会错帧。
+        if (!headEvent) return;
+        m_readBuffer.clear();
+        m_rxLocked = true;
+    }
     m_readBuffer.append(incoming);
-    
+
     // DMX512 每帧固定 513 字节 (Start Code 0x00 + 512 channels)
-    // 串口层可能把一帧拆成多次 read, 所以用缓冲区对齐
+    // 串口层可能把一帧拆成多次 read, 锁相后纯按定长切片
     while (m_readBuffer.size() >= 513) {
-        // 尝试找到 Start Code (0x00) 作为帧对齐标记
-        int startIdx = -1;
-        for (int i = 0; i < m_readBuffer.size() && i < 10; ++i) {
-            if (quint8(m_readBuffer[i]) == 0x00) {
-                startIdx = i;
-                break;
-            }
-        }
-        
-        if (startIdx < 0) {
-            // 没找到 Start Code, 丢弃全部
+        if (quint8(m_readBuffer[0]) != 0x00) {
+            // 帧头不符 → 相位丢失 (丢字节/驱动粘包跨界): 清空回到未锁相,
+            // 等下一个"0x00 + 大间隔"帧头事件重锁, 绝不在数据 0x00 上凑合成帧
             m_readBuffer.clear();
+            m_rxLocked = false;
             break;
         }
-        
-        if (startIdx > 0) {
-            m_readBuffer = m_readBuffer.mid(startIdx);
-        }
-        
-        if (m_readBuffer.size() < 513) break;
-        
+
         // 取出一帧: Start Code + 512 channels
         QByteArray frame = m_readBuffer.left(513);
         m_readBuffer = m_readBuffer.mid(513);
-        
+
         LightFrame lf;
         lf.sourceProtocol = ProtocolType::Dmx512;
         lf.universe = 0;  // DMX512 没有多 Universe
@@ -132,8 +146,14 @@ void Dmx512Source::processSerialData() {
         lf.dmxData = frame.mid(1, 512); // 跳过 Start Code
         lf.timestampUs = QDateTime::currentMSecsSinceEpoch() * 1000;
         lf.sequence = quint32(m_framesReceived);
-        
+
         m_framesReceived++;
         emit frameReceived(lf);
+    }
+
+    // 防止异常数据无限累积
+    if (m_readBuffer.size() > 4096) {
+        m_readBuffer.clear();
+        m_rxLocked = false;
     }
 }
