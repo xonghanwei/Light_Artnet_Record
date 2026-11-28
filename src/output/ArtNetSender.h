@@ -7,6 +7,7 @@
 #include <QUdpSocket>
 #include <QHostAddress>
 #include <QList>
+#include <QSet>
 #include <cstdint>
 
 #pragma pack(push, 1)
@@ -85,6 +86,9 @@ public:
      * @param universeData key=encoded universe
      */
     void sendMultipleUniverses(const QMap<quint16, QByteArray> &universeData);
+
+    /** @brief 全部目标黑场: 覆盖配置的 Universe 与本次运行已输出过的 Universe */
+    void blackout();
     
 signals:
     void targetAdded(int id, const QString &ip, quint16 port);
@@ -107,6 +111,7 @@ private:
     bool m_running = false;
     int m_nextTargetId = 1;
     uint8_t m_sequenceCounter = 0;
+    QSet<quint16> m_knownUniverses;
 };
 
 #endif // ARTNET_SENDER_H

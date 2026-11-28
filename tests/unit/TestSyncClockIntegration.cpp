@@ -147,9 +147,6 @@ private slots:
     // ===== L10: RecorderEngine SyncSource 映射 → ArtRecHeader timeCodeType 正确性 =====
     void test_recorderEngine_syncSource_mapsToArtRecHeader_timeCodeType();
 
-    // ===== L11: RecorderEngine pause/resume × InternalTimerClock — pause 期间不写帧 + resume 后连续 =====
-    void test_recorderEngine_pauseResume_pauseWritesZero_resumeContinues();
-
     // ===== L12: RecorderEngine (MidiMTC) full-frame 注入端到端 — 驱动 frameRecorded + ArtRec =====
     void test_recorderEngine_midiMTC_fullFrame_injectDrivesRecording();
 
@@ -177,9 +174,6 @@ private slots:
     // ===== L20: 零帧录制 → recordingFinished(0,0) + ArtRec 仍可读 =====
     void test_recorderEngine_stopWithZeroFrames_artrecReadable();
 
-    // ===== L21: 暂停期间被动时钟帧被丢弃, 恢复后从后续帧继续 =====
-    void test_recorderEngine_pauseWithPassiveClock_dropsFramesThenResumes();
-
     // ===== L22: RecorderEngine → ArtRec → Json: DMX 载荷跨格式保真 =====
     void test_recorderEngine_dmxPayload_jsonPreserved();
 
@@ -194,9 +188,6 @@ private slots:
 
     // ===== L26: ArtNet TimeCode 2s 超时 → RecorderEngine 自动停止 =====
     void test_recorderEngine_artNetTCTimeout_autoStop();
-
-    // ===== L27: 暂停期间时钟超时 → 从 Paused 直接 finalize 部分文件 =====
-    void test_recorderEngine_pausedThenTimeout_finalizesPartialFile();
 
     // ===== L28: 输出文件创建失败 → 错误传播 + 端口资源释放 =====
     void test_recorderEngine_outputFileCreateFailure_releasesResources();
@@ -216,9 +207,6 @@ private slots:
     // ===== L33: 同一实例切换同步源 (TimecodeFile → ArtNetTimeCode) =====
     void test_recorderEngine_syncSourceSwitch_rebuildsClockAndHeader();
 
-    // ===== L34: 暂停期间 DMX 缓存继续更新, 恢复后进入下一帧; 引擎时间码 API 与时钟一致 =====
-    void test_recorderEngine_dmxCachedWhilePaused_usedAfterResume();
-
     // ===== L35: 25fps 引擎 header frameRate/timeCodeFormat 映射 + 时间戳步进 =====
     void test_recorderEngine_25fps_headerFormatMapping();
 
@@ -227,9 +215,6 @@ private slots:
 
     // ===== L37: 边录边转发 + 每目标 Universe 过滤 =====
     void test_recorderEngine_passthrough_perTargetUniverseFilter();
-
-    // ===== L38: ArtNet TimeCode 暂停期间包被丢弃, 恢复后继续 (不触发超时) =====
-    void test_recorderEngine_artNetTCPauseResume_dropsPacketsContinues();
 
     // ===== L39: 两个引擎争用同一 TC 端口 → 第二个启动失败, 第一个不受影响 =====
     void test_twoEngines_sameTcPort_secondFailsFirstUnaffected();
@@ -243,9 +228,6 @@ private slots:
     // ===== L42: start() 重入保护 — 录制中再调 start 返回 false, 不破坏现有录制 =====
     void test_recorderEngine_startReentry_returnsFalseKeepsRecording();
 
-    // ===== L43: pause()/resume() 在错误状态下为 no-op =====
-    void test_recorderEngine_pauseResume_noopOnWrongState();
-
     // ===== L44: ArtNetReceiver 端口冲突 → start 失败 + cleanup 释放时钟 =====
     void test_recorderEngine_receiverPortConflict_failsAndCleansUp();
 
@@ -257,9 +239,6 @@ private slots:
 
     // ===== L47: 帧回退跳过 — 循环 TC 文件第二轮 frameIndex 回 0 被丢弃 =====
     void test_recorderEngine_loopingTcFile_rollbackFramesSkipped();
-
-    // ===== L48: stop() 从 Paused 状态触发 finalize =====
-    void test_recorderEngine_stopFromPaused_finalizesCorrectly();
 
     // ===== L49: 自动停止后再显式 stop() → 不重复 finalize/信号 =====
     void test_recorderEngine_stopAfterAutoStop_singleFinishEvent();
@@ -273,17 +252,8 @@ private slots:
     // ===== L52: 29fps + ArtNetTC → header timeCodeFormat=2 且时间戳按 29fps 计算 =====
     void test_recorderEngine_29fps_artNetTC_headerFormatMapping();
 
-    // ===== L53: TimecodeFile 播放中暂停 → 文件 EOF 时仍需自动 finalize =====
-    void test_recorderEngine_tcFileEofWhilePaused_autoFinalizes();
-
-    // ===== L54: statusUpdate 仅在 Recording 状态下产生 (Paused/Stopped 冻结) =====
-    void test_recorderEngine_statusUpdate_onlyWhileRecording();
-
     // ===== L55: 24fps + ArtNetTC → header timeCodeFormat=0 映射 =====
     void test_recorderEngine_24fps_artNetTC_headerFormatMapping();
-
-    // ===== L56: 暂停同时冻结节流与转发, 恢复后用最新缓存 =====
-    void test_recorderEngine_pauseStopsPassthrough_resumeForwardsLatest();
 
     // ===== L57: maxDurationUs=0 → 不自动停止 (不限时长) =====
     void test_recorderEngine_maxDurationZero_noAutoStop();
@@ -939,8 +909,8 @@ void TestSyncClockIntegration::test_internalTimer_multiUniverse_recorderEngine_p
     QVERIFY(engine.start(cfg));
 
     // 模拟 ArtNetReceiver 发来 DMX 数据
-    // RecorderEngine 内部 ArtNetReceiver 会 bind artNetPort + 1 (避开时钟端口)
-    quint16 receiverPort = cfg.artNetPort + 1;
+    // v2 语义: 仅 ArtNetTimeCode 源让 Receiver 用 artNetPort + 1, 其余源直接 bind artNetPort
+    quint16 receiverPort = cfg.artNetPort;
     QUdpSocket sender;
     QVERIFY(sender.bind(QHostAddress("0.0.0.0"), quint16(0)));
 
@@ -948,7 +918,7 @@ void TestSyncClockIntegration::test_internalTimer_multiUniverse_recorderEngine_p
         QByteArray pkt(19 + data.size(), char(0));   // 18 头 + 起始码 + 数据
         memcpy(pkt.data(), "Art-Net", 7);
         pkt[7] = 0;
-        pkt[8] = 0x50; pkt[9] = 0x00;   // opcode 小端 0x5000 → ArtDMX
+        pkt[8] = 0x00; pkt[9] = 0x50;   // opcode 小端 0x5000 → ArtDMX
         pkt[10] = 0x00; pkt[11] = 0x0E;  // protocol version 0x000E
         pkt[12] = 0; pkt[13] = 0;
         pkt[14] = quint8(portAddress & 0xFF);
@@ -960,14 +930,14 @@ void TestSyncClockIntegration::test_internalTimer_multiUniverse_recorderEngine_p
         return pkt;
     };
 
-    // 先发几帧让 RecorderEngine 有机会缓存 DMX
+    // 先发几帧让 RecorderEngine 有机会缓存 DMX (端口地址必须与配置的 universe 一致)
     for (int i = 0; i < 3; ++i) {
         QTest::qWait(40);  // 等一个 30fps 周期
         QByteArray dmx1(512, char(100));
-        sender.writeDatagram(makeArtNetDmxPkt(0x0000, dmx1),
+        sender.writeDatagram(makeArtNetDmxPkt(cfg.universes.at(0), dmx1),
                              QHostAddress("127.0.0.1"), receiverPort);
         QByteArray dmx2(512, char(200));
-        sender.writeDatagram(makeArtNetDmxPkt(0x0001, dmx2),
+        sender.writeDatagram(makeArtNetDmxPkt(cfg.universes.at(1), dmx2),
                              QHostAddress("127.0.0.1"), receiverPort);
     }
 
@@ -1055,75 +1025,6 @@ void TestSyncClockIntegration::test_recorderEngine_syncSource_mapsToArtRecHeader
                  QString("%1: header.timeCodeType 期望=%2 实际=%3")
                      .arg(c.label).arg(c.expectedHeaderTcType).arg(got).toUtf8());
     }
-}
-
-// ============================================================
-// L11: RecorderEngine pause/resume × InternalTimerClock
-// 覆盖: RecorderEngine::pause() → m_state=Paused 不写帧, resume() → m_state=Recording 恢复写帧
-//       ArtRec 文件帧序号在 pause 前后连续 (无 gap)
-// ============================================================
-void TestSyncClockIntegration::test_recorderEngine_pauseResume_pauseWritesZero_resumeContinues() {
-    QTemporaryDir dir;
-    RecorderEngine engine;
-
-    QSignalSpy spyFrame(&engine, &RecorderEngine::frameRecorded);
-    QSignalSpy spyState(&engine, &RecorderEngine::stateChanged);
-
-    RecorderEngine::Config cfg;
-    cfg.outputFilePath = dir.path() + "/pause_resume.artrec";
-    cfg.frameRate = 30;
-    cfg.syncSource = RecorderEngine::SyncSource::InternalClock;
-    cfg.universes = { encodeUniverse(0, 0, 1) };
-    cfg.artNetPort = 26710;
-    QVERIFY(engine.start(cfg));
-
-    // 阶段 A: 正常录制, 等到至少 5 帧再 pause, 避免固定时长受系统调度影响
-    QTRY_VERIFY_WITH_TIMEOUT(spyFrame.count() >= 5, 2000);
-    int countBeforePause = spyFrame.count();
-
-    // pause → 状态变 Paused
-    engine.pause();
-    QTest::qWait(20);  // 等 pause 信号
-    RecordState afterPause = static_cast<RecordState>(spyState.last().at(0).toInt());
-    QCOMPARE(afterPause, RecordState::Paused);
-
-    // 阶段 B: pause 期间 ~200ms → frameRecorded 应不增加
-    QTest::qWait(200);
-    int countDuringPause = spyFrame.count();
-    QVERIFY2(countDuringPause == countBeforePause,
-             QString("pause 期间不应有新帧: before=%1 during=%2 diff=%3")
-                 .arg(countBeforePause).arg(countDuringPause)
-                 .arg(countDuringPause - countBeforePause).toUtf8());
-
-    // resume → 状态回到 Recording
-    engine.resume();
-    QTest::qWait(20);
-    RecordState afterResume = static_cast<RecordState>(spyState.last().at(0).toInt());
-    QCOMPARE(afterResume, RecordState::Recording);
-
-    // 阶段 C: resume 后等到至少新增 5 帧 → 帧号继续递增, 不应回退
-    QTRY_VERIFY_WITH_TIMEOUT(spyFrame.count() >= countBeforePause + 5, 2000);
-
-    // 帧序号验证: 收集所有 frameIndex, 应严格递增
-    qint64 lastIdx = -1;
-    for (int i = 0; i < spyFrame.count(); ++i) {
-        qint64 idx = spyFrame.at(i).at(0).toLongLong();
-        QVERIFY2(idx > lastIdx,
-                 QString("frameIndex 应严格递增: last=%1 cur=%2 (i=%3)")
-                     .arg(lastIdx).arg(idx).arg(i).toUtf8());
-        lastIdx = idx;
-    }
-
-    engine.stop();
-
-    // 读 ArtRec 文件验证帧数与 frameRecorded 信号一致
-    ArtRecStorage storage;
-    QVERIFY(storage.open(cfg.outputFilePath));
-    int readCount = 0;
-    StorageFrame fr;
-    while (storage.readNextFrame(fr)) ++readCount;
-    storage.close();
-    QCOMPARE(readCount, spyFrame.count());
 }
 
 // ============================================================
@@ -1283,7 +1184,7 @@ void TestSyncClockIntegration::test_recorderEngine_quadrupleFormatRoundTrip_time
         QByteArray pkt(19 + data.size(), char(0));   // 18 头 + 起始码 + 数据
         memcpy(pkt.data(), "Art-Net", 7);
         pkt[7] = 0;
-        pkt[8] = 0x50; pkt[9] = 0x00;
+        pkt[8] = 0x00; pkt[9] = 0x50;
         pkt[10] = 0x00; pkt[11] = 0x0E;
         pkt[12] = 0; pkt[13] = 0;
         pkt[14] = quint8(portAddress & 0xFF);
@@ -1323,13 +1224,19 @@ void TestSyncClockIntegration::test_recorderEngine_quadrupleFormatRoundTrip_time
     QVERIFY(artrecReader->open(artrec1Path));
     QVERIFY(jsonWriter->create(jsonPath, artrecReader->meta(), artrecReader->universes()));
 
+    // v2 读回的帧序号是顺序索引, 时间戳由 SMPTE 量化; 以首次读回值为基准做回环保真
+    QVector<qint64> expectedIdx;
+    QVector<qint64> expectedTs;
     StorageFrame fr;
     int jsonWriteCount = 0;
     while (artrecReader->readNextFrame(fr)) {
+        expectedIdx.append(fr.frameIndex);
+        expectedTs.append(fr.timestampUs);
         QVERIFY(jsonWriter->writeFrame(fr));
         ++jsonWriteCount;
     }
-    QVERIFY(jsonWriteCount == originalFrameCount);
+    // v2 容器会丢弃同码/倒退时码的帧, 落盘帧数可能少于信号帧数
+    QVERIFY(jsonWriteCount > 0);
     QVERIFY(jsonWriter->finalize(artrecReader->meta().totalFrames, artrecReader->meta().totalDurationUs));
     artrecReader->close(); jsonWriter->close();
     delete artrecReader; delete jsonWriter;
@@ -1349,7 +1256,7 @@ void TestSyncClockIntegration::test_recorderEngine_quadrupleFormatRoundTrip_time
         QVERIFY(artrecWriter2->writeFrame(fr2));
         ++artrec2WriteCount;
     }
-    QVERIFY(artrec2WriteCount == originalFrameCount);
+    QVERIFY(artrec2WriteCount == jsonWriteCount);
     QVERIFY(artrecWriter2->finalize(jsonReader->meta().totalFrames, jsonReader->meta().totalDurationUs));
     jsonReader->close(); artrecWriter2->close();
     delete jsonReader; delete artrecWriter2;
@@ -1361,21 +1268,20 @@ void TestSyncClockIntegration::test_recorderEngine_quadrupleFormatRoundTrip_time
     int readIdx = 0;
     StorageFrame finalFr;
     while (finalReader.readNextFrame(finalFr)) {
+        QVERIFY2(readIdx < expectedTs.size(), "读回帧数不应超过原始帧数");
         // 对比 timestampUs — 必须精确相等 (跨格式无损)
-        qint64 expectedTs = spyFrame.at(readIdx).at(1).toLongLong();
-        QVERIFY2(finalFr.timestampUs == expectedTs,
+        QVERIFY2(finalFr.timestampUs == expectedTs.at(readIdx),
                  QString("最终 Frame %1: ts=%2 != 原始 ts=%3")
-                     .arg(readIdx).arg(finalFr.timestampUs).arg(expectedTs).toUtf8());
+                     .arg(readIdx).arg(finalFr.timestampUs).arg(expectedTs.at(readIdx)).toUtf8());
 
         // 对比 frameIndex — 必须精确相等
-        qint64 expectedIdx = spyFrame.at(readIdx).at(0).toLongLong();
-        QCOMPARE(finalFr.frameIndex, expectedIdx);
+        QCOMPARE(finalFr.frameIndex, expectedIdx.at(readIdx));
 
         ++readIdx;
     }
     finalReader.close();
 
-    QCOMPARE(readIdx, originalFrameCount);
+    QCOMPARE(readIdx, jsonWriteCount);
 }
 
 // ============================================================
@@ -1471,10 +1377,11 @@ void TestSyncClockIntegration::test_recorderEngine_midiMTC_duplicateAndBackwardF
     QVERIFY(storage.open(cfg.outputFilePath));
     StorageFrame frame;
     QVERIFY(storage.readNextFrame(frame));
-    QCOMPARE(frame.frameIndex, qint64(30));
+    // v2 帧序号为顺序索引 (时间信息在 SMPTE/时间戳里)
+    QCOMPARE(frame.frameIndex, qint64(0));
     QCOMPARE(frame.timestampUs, qint64(1000000));
     QVERIFY(storage.readNextFrame(frame));
-    QCOMPARE(frame.frameIndex, qint64(60));
+    QCOMPARE(frame.frameIndex, qint64(1));
     QCOMPARE(frame.timestampUs, qint64(2000000));
     QVERIFY(!storage.readNextFrame(frame));
     storage.close();
@@ -1541,7 +1448,8 @@ void TestSyncClockIntegration::test_recorderEngine_artNetTimeCode_udpDmxPipeline
     while (storage.readNextFrame(frame)) {
         QVERIFY(readCount < 3);
         const qint64 expectedTs = artNetTCToUs(0, 0, quint8(readCount + 1), 0);
-        QCOMPARE(frame.frameIndex, qint64((readCount + 1) * 30));
+        // v2 容器帧序号为顺序索引 (时间信息在 SMPTE/时间戳里)
+        QCOMPARE(frame.frameIndex, qint64(readCount));
         QCOMPARE(frame.timestampUs, expectedTs);
         QCOMPARE(spyFrame.at(readCount).at(1).toLongLong(), expectedTs);
         QCOMPARE(frame.universeData.value(0), dmx);
@@ -1607,15 +1515,16 @@ void TestSyncClockIntegration::test_recorderEngine_dmxCachePerFrame_changingData
 
     StorageFrame frame;
     QVERIFY(storage.readNextFrame(frame));
-    QCOMPARE(frame.frameIndex, qint64(30));
+    QCOMPARE(frame.frameIndex, qint64(0));
+    // 首帧尚无 DMX → 必须落全零 512 字节, 保证与帧对齐
     QCOMPARE(frame.universeData.value(0), QByteArray(512, char(0x00)));
 
     QVERIFY(storage.readNextFrame(frame));
-    QCOMPARE(frame.frameIndex, qint64(60));
+    QCOMPARE(frame.frameIndex, qint64(1));
     QCOMPARE(frame.universeData.value(0), dmxA);
 
     QVERIFY(storage.readNextFrame(frame));
-    QCOMPARE(frame.frameIndex, qint64(90));
+    QCOMPARE(frame.frameIndex, qint64(2));
     QCOMPARE(frame.universeData.value(0), dmxB);
 
     QVERIFY(!storage.readNextFrame(frame));
@@ -1729,68 +1638,6 @@ void TestSyncClockIntegration::test_recorderEngine_stopWithZeroFrames_artrecRead
 }
 
 // ============================================================
-// L21: 暂停期间被动时钟帧被丢弃, 恢复后从更晚的帧继续
-// 覆盖: RecorderEngine::pause() 只改状态 (时钟继续产出),
-//       onSyncFrameTick 在 Paused 时直接返回 → 帧不写;
-//       resume 后 frameIndex > m_lastFrameIndex 才写, 暂停期间的帧形成空档
-// ============================================================
-void TestSyncClockIntegration::test_recorderEngine_pauseWithPassiveClock_dropsFramesThenResumes() {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-
-    RecorderEngine engine;
-    QSignalSpy spyFrame(&engine, &RecorderEngine::frameRecorded);
-    QSignalSpy spyState(&engine, &RecorderEngine::stateChanged);
-
-    RecorderEngine::Config cfg;
-    cfg.outputFilePath = dir.path() + "/pause_passive.artrec";
-    cfg.frameRate = 30;
-    cfg.syncSource = RecorderEngine::SyncSource::MidiMTC;
-    cfg.universes = { encodeUniverse(0, 0, 1) };
-    cfg.artNetPort = 26721;
-    QVERIFY(engine.start(cfg));
-
-    // 帧 1: 1s → 正常写入
-    for (auto q : makeMtcQF(0, 0, 1, 0)) engine.injectMidiMtcQuarterFrame(q);
-    QCOMPARE(spyFrame.count(), 1);
-
-    // 暂停 → 时钟继续产出 2s/3s 帧, 但引擎丢弃
-    engine.pause();
-    QCOMPARE(engine.state(), RecordState::Paused);
-    QCOMPARE(static_cast<RecordState>(spyState.last().at(0).toInt()), RecordState::Paused);
-
-    for (auto q : makeMtcQF(0, 0, 2, 0)) engine.injectMidiMtcQuarterFrame(q);
-    for (auto q : makeMtcQF(0, 0, 3, 0)) engine.injectMidiMtcQuarterFrame(q);
-    QCOMPARE(spyFrame.count(), 1);
-
-    // 恢复 → 4s 帧应写入
-    engine.resume();
-    QCOMPARE(engine.state(), RecordState::Recording);
-    for (auto q : makeMtcQF(0, 0, 4, 0)) engine.injectMidiMtcQuarterFrame(q);
-    QCOMPARE(spyFrame.count(), 2);
-    QCOMPARE(spyFrame.at(1).at(0).toLongLong(), qint64(120));
-    QCOMPARE(spyFrame.at(1).at(1).toLongLong(), qint64(4000000));
-
-    engine.stop();
-
-    // ArtRec 中只应有 1s 与 4s 两帧, 暂停期间的 2s/3s 不落盘
-    ArtRecStorage storage;
-    QVERIFY(storage.open(cfg.outputFilePath));
-
-    StorageFrame frame;
-    QVERIFY(storage.readNextFrame(frame));
-    QCOMPARE(frame.frameIndex, qint64(30));
-    QCOMPARE(frame.timestampUs, qint64(1000000));
-
-    QVERIFY(storage.readNextFrame(frame));
-    QCOMPARE(frame.frameIndex, qint64(120));
-    QCOMPARE(frame.timestampUs, qint64(4000000));
-
-    QVERIFY(!storage.readNextFrame(frame));
-    storage.close();
-}
-
-// ============================================================
 // L22: RecorderEngine → ArtRec → Json — DMX 载荷跨格式保真
 // 覆盖: ArtNetReceiver → 引擎 DMX 缓存 → ArtRecWriter → JsonStorage 序列化/读回
 //       注: ArtRecReader 不暴露 dataChanged 标志, 故此处只验证载荷本身
@@ -1863,14 +1710,15 @@ void TestSyncClockIntegration::test_recorderEngine_dmxPayload_jsonPreserved() {
     QVERIFY(jsonReader->open(jsonPath));
 
     const QList<QByteArray> expectedData = {
-        QByteArray(512, char(0x00)), dmxA, dmxA, dmxB
+        QByteArray(512, char(0x00)), dmxA, dmxA, dmxB   // 首帧无 DMX → 补零
     };
 
     int idx = 0;
     StorageFrame jf;
     while (jsonReader->readNextFrame(jf)) {
         QVERIFY2(idx < expectedData.size(), "帧数不应超过 4");
-        QCOMPARE(jf.frameIndex, qint64(idx + 1) * 30);
+        // v2 帧序号为顺序索引
+        QCOMPARE(jf.frameIndex, qint64(idx));
         QCOMPARE(jf.universeData.value(0), expectedData[idx]);
         ++idx;
     }
@@ -1937,7 +1785,7 @@ void TestSyncClockIntegration::test_recorderEngine_restartSameInstance_clearsDmx
     QCOMPARE(f1.universeData.value(0), dmxA);
     s1.close();
 
-    // 第二次文件: 全零
+    // 第二次文件: 无 DMX → 全零 (旧缓存已清)
     ArtRecStorage s2;
     QVERIFY(s2.open(dir.path() + "/restart_2.artrec"));
     QCOMPARE(s2.meta().totalFrames, quint32(1));
@@ -2044,7 +1892,10 @@ void TestSyncClockIntegration::test_recorderEngine_tcFileFpsMismatch_timestampsF
     StorageFrame frame;
     while (storage.readNextFrame(frame)) {
         QCOMPARE(frame.frameIndex, qint64(idx));
-        QCOMPARE(frame.timestampUs, qint64(idx) * 40000LL);
+        // v2 以 SMPTE 落盘: 25fps 文件时间戳按引擎 30fps 四舍五入到最近帧
+        const qint64 fileTs = qint64(idx) * 40000LL;
+        const qint64 smpteFrame = (fileTs * 30 + 500000LL) / 1000000LL;
+        QCOMPARE(frame.timestampUs, smpteFrame * 1000000LL / 30);
         ++idx;
     }
     storage.close();
@@ -2086,51 +1937,6 @@ void TestSyncClockIntegration::test_recorderEngine_artNetTCTimeout_autoStop() {
     QVERIFY(storage.open(cfg.outputFilePath));
     QCOMPARE(storage.meta().totalFrames, quint32(0));
     StorageFrame frame;
-    QVERIFY(!storage.readNextFrame(frame));
-    storage.close();
-}
-
-// ============================================================
-// L27: 暂停期间时钟超时 — 引擎从 Paused 直接停止并 finalize 已录部分
-// 覆盖: pause() 后 onSyncClockFinished → stop() 在 Paused 状态下的收尾路径
-// ============================================================
-void TestSyncClockIntegration::test_recorderEngine_pausedThenTimeout_finalizesPartialFile() {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-
-    RecorderEngine engine;
-    QSignalSpy spyFrame(&engine, &RecorderEngine::frameRecorded);
-    QSignalSpy spyFinish(&engine, &RecorderEngine::recordingFinished);
-
-    RecorderEngine::Config cfg;
-    cfg.outputFilePath = dir.path() + "/paused_timeout.artrec";
-    cfg.frameRate = 30;
-    cfg.syncSource = RecorderEngine::SyncSource::MidiMTC;
-    cfg.universes = { encodeUniverse(0, 0, 1) };
-    cfg.artNetPort = 26727;
-    QVERIFY(engine.start(cfg));
-
-    // 暂停前写入 1 帧 (1s)
-    for (auto q : makeMtcQF(0, 0, 1, 0)) engine.injectMidiMtcQuarterFrame(q);
-    QCOMPARE(spyFrame.count(), 1);
-
-    engine.pause();
-    QCOMPARE(engine.state(), RecordState::Paused);
-
-    // 暂停期间不再喂帧 → 2s 后 MTC 超时 → clockFinished → stop()
-    QVERIFY2(spyFinish.wait(3500), "暂停期间超时应仍触发 recordingFinished");
-    QCOMPARE(engine.state(), RecordState::Stopped);
-    QCOMPARE(spyFinish.at(0).at(0).toLongLong(), qint64(1));          // 已录帧数
-    QCOMPARE(spyFinish.at(0).at(1).toLongLong(), qint64(1000000));    // 时长 = 最后一帧 ts
-
-    // 暂停前的帧必须已落盘
-    ArtRecStorage storage;
-    QVERIFY(storage.open(cfg.outputFilePath));
-    QCOMPARE(storage.meta().totalFrames, quint32(1));
-    StorageFrame frame;
-    QVERIFY(storage.readNextFrame(frame));
-    QCOMPARE(frame.frameIndex, qint64(30));
-    QCOMPARE(frame.timestampUs, qint64(1000000));
     QVERIFY(!storage.readNextFrame(frame));
     storage.close();
 }
@@ -2212,6 +2018,7 @@ void TestSyncClockIntegration::test_recorderEngine_headerMetadataPropagation() {
     const StorageMeta meta = storage.meta();
 
     QCOMPARE(meta.frameRate, quint16(30));
+    // 无 DMX 也会按配置的 universe 补零落帧, 因此 universe 表仍推导出 1 路
     QCOMPARE(meta.universeCount, quint16(1));
     QCOMPARE(meta.totalFrames, quint32(3));
     QCOMPARE(meta.totalDurationUs, quint64(2 * 1000000LL / 30));  // 末帧 ts
@@ -2288,7 +2095,7 @@ void TestSyncClockIntegration::test_recorderEngine_syncTick_passthroughForwardsA
     QVERIFY(storage.open(cfg.outputFilePath));
     StorageFrame frame;
     QVERIFY(storage.readNextFrame(frame));
-    QCOMPARE(frame.frameIndex, qint64(30));
+    QCOMPARE(frame.frameIndex, qint64(0));
     QCOMPARE(frame.universeData.value(0), dmx);
     storage.close();
 }
@@ -2349,7 +2156,7 @@ void TestSyncClockIntegration::test_twoRecorderEngines_isolatedFramesAndDmxCache
     QVERIFY(!sa.readNextFrame(fa));
     sa.close();
 
-    // B: 自己的帧 + 全零 (不受 A 的 DMX 影响)
+    // B: 自己的帧, 无 DMX → 全零 (不受 A 的 DMX 影响)
     ArtRecStorage sb;
     QVERIFY(sb.open(cfgB.outputFilePath));
     StorageFrame fb;
@@ -2423,7 +2230,7 @@ void TestSyncClockIntegration::test_recorderEngine_multiUniverseDmx_xmlPayloadPr
 
     StorageFrame xf;
     QVERIFY(xmlReader->readNextFrame(xf));
-    QCOMPARE(xf.frameIndex, qint64(30));
+    QCOMPARE(xf.frameIndex, qint64(0));
     QCOMPARE(xf.universeData.value(0), dmx1);
     QCOMPARE(xf.universeData.value(1), dmx2);
     QVERIFY(!xmlReader->readNextFrame(xf));
@@ -2512,71 +2319,6 @@ void TestSyncClockIntegration::test_recorderEngine_syncSourceSwitch_rebuildsCloc
     QVERIFY(r2.open(cfg.outputFilePath));
     QCOMPARE(r2.header().timeCodeType, quint8(1));  // ArtNetTimeCode
     r2.close();
-}
-
-// ============================================================
-// L34: 暂停期间 DMX 缓存继续更新 — 恢复后新数据进入下一帧
-// 覆盖: pause 只冻结写帧, 不冻结 ArtNetReceiver/缓存;
-//       同时验证 engine.currentTimeCode()/getCurrentTimestampUs() 与时钟一致
-// ============================================================
-void TestSyncClockIntegration::test_recorderEngine_dmxCachedWhilePaused_usedAfterResume() {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-
-    RecorderEngine engine;
-    QSignalSpy spyFrame(&engine, &RecorderEngine::frameRecorded);
-
-    RecorderEngine::Config cfg;
-    cfg.outputFilePath = dir.path() + "/paused_cache.artrec";
-    cfg.frameRate = 30;
-    cfg.syncSource = RecorderEngine::SyncSource::MidiMTC;
-    cfg.universes = { encodeUniverse(0, 0, 1) };
-    cfg.artNetPort = 26736;
-    QVERIFY(engine.start(cfg));
-
-    // 帧 1 (1s): 尚未收到 DMX → 全零
-    for (auto q : makeMtcQF(0, 0, 1, 0)) engine.injectMidiMtcQuarterFrame(q);
-    QCOMPARE(spyFrame.count(), 1);
-
-    // 引擎时间码 API 必须与时钟一致
-    const TimeCode tc1 = engine.currentTimeCode();
-    QCOMPARE(tc1.hours, 0);
-    QCOMPARE(tc1.minutes, 0);
-    QCOMPARE(tc1.seconds, 1);
-    QCOMPARE(tc1.frames, 0);
-
-    // 暂停 → 期间收到 DMX 0x55 (只更新缓存, 不写帧)
-    engine.pause();
-    QUdpSocket sender;
-    QVERIFY(sender.bind(QHostAddress("0.0.0.0"), quint16(0)));
-    const QByteArray dmx(512, char(0x55));
-    sender.writeDatagram(makeArtDmxPacket(cfg.universes.first(), dmx),
-                         QHostAddress("127.0.0.1"), cfg.artNetPort);
-    QTest::qWait(150);
-    for (auto q : makeMtcQF(0, 0, 2, 0)) engine.injectMidiMtcQuarterFrame(q);
-    QCOMPARE(spyFrame.count(), 1);   // 暂停期间不写帧
-
-    // 恢复后 3s 帧应带上暂停期间收到的数据
-    engine.resume();
-    for (auto q : makeMtcQF(0, 0, 3, 0)) engine.injectMidiMtcQuarterFrame(q);
-    QCOMPARE(spyFrame.count(), 2);
-    QCOMPARE(spyFrame.at(1).at(0).toLongLong(), qint64(90));
-
-    engine.stop();
-    sender.close();
-
-    ArtRecStorage storage;
-    QVERIFY(storage.open(cfg.outputFilePath));
-    StorageFrame frame;
-    QVERIFY(storage.readNextFrame(frame));
-    QCOMPARE(frame.frameIndex, qint64(30));
-    QCOMPARE(frame.universeData.value(0), QByteArray(512, char(0x00)));
-    QVERIFY(storage.readNextFrame(frame));
-    QCOMPARE(frame.frameIndex, qint64(90));
-    QCOMPARE(frame.timestampUs, qint64(3000000));
-    QCOMPARE(frame.universeData.value(0), dmx);
-    QVERIFY(!storage.readNextFrame(frame));
-    storage.close();
 }
 
 // ============================================================
@@ -2684,12 +2426,12 @@ void TestSyncClockIntegration::test_recorderEngine_artNetTCTimeoutMidRecording_p
 
     StorageFrame frame;
     QVERIFY(storage.readNextFrame(frame));
-    QCOMPARE(frame.frameIndex, qint64(30));
+    QCOMPARE(frame.frameIndex, qint64(0));
     QCOMPARE(frame.timestampUs, qint64(1000000));
     QCOMPARE(frame.universeData.value(0), dmx);
 
     QVERIFY(storage.readNextFrame(frame));
-    QCOMPARE(frame.frameIndex, qint64(60));
+    QCOMPARE(frame.frameIndex, qint64(1));
     QCOMPARE(frame.timestampUs, qint64(2000000));
     QCOMPARE(frame.universeData.value(0), dmx);
     storage.close();
@@ -2789,67 +2531,6 @@ void TestSyncClockIntegration::test_recorderEngine_passthrough_perTargetUniverse
     QVERIFY(storage.readNextFrame(frame));
     QCOMPARE(frame.universeData.value(0), dmx1);
     QCOMPARE(frame.universeData.value(1), dmx2);
-    storage.close();
-}
-
-// ============================================================
-// L38: ArtNet TimeCode 暂停期间包被丢弃 — 恢复后从更晚的时间码继续
-// 覆盖: 主动 UDP 时钟在 pause 下仍持续计时 (不触发 2s 超时),
-//       onSyncFrameTick 因 Paused 直接返回
-// ============================================================
-void TestSyncClockIntegration::test_recorderEngine_artNetTCPauseResume_dropsPacketsContinues() {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-
-    RecorderEngine engine;
-    QSignalSpy spyFrame(&engine, &RecorderEngine::frameRecorded);
-    QSignalSpy spyFinish(&engine, &RecorderEngine::recordingFinished);
-
-    RecorderEngine::Config cfg;
-    cfg.outputFilePath = dir.path() + "/artnet_pause.artrec";
-    cfg.frameRate = 30;
-    cfg.syncSource = RecorderEngine::SyncSource::ArtNetTimeCode;
-    cfg.universes = { encodeUniverse(0, 0, 1) };
-    cfg.artNetPort = 26742;
-    QVERIFY(engine.start(cfg));
-
-    QUdpSocket sender;
-    QVERIFY(sender.bind(quint16(0)));
-
-    // 帧 1: 1s
-    sender.writeDatagram(makeArtNetTC(0, 0, 1, 0, 3), QHostAddress::LocalHost, cfg.artNetPort);
-    QTRY_VERIFY_WITH_TIMEOUT(spyFrame.count() >= 1, 1500);
-
-    // 暂停 → 期间 2s/3s 包到达但被丢弃
-    engine.pause();
-    QCOMPARE(engine.state(), RecordState::Paused);
-    sender.writeDatagram(makeArtNetTC(0, 0, 2, 0, 3), QHostAddress::LocalHost, cfg.artNetPort);
-    QTRY_VERIFY_WITH_TIMEOUT(engine.currentTimeCode().seconds >= 2, 1500);
-    sender.writeDatagram(makeArtNetTC(0, 0, 3, 0, 3), QHostAddress::LocalHost, cfg.artNetPort);
-    QTRY_VERIFY_WITH_TIMEOUT(engine.currentTimeCode().seconds >= 3, 1500);
-    QCOMPARE(spyFrame.count(), 1);
-    QCOMPARE(spyFinish.count(), 0);   // 短暂停不应触发超时
-
-    // 恢复 → 4s 帧写入, 空档 2s/3s 不落盘
-    engine.resume();
-    sender.writeDatagram(makeArtNetTC(0, 0, 4, 0, 3), QHostAddress::LocalHost, cfg.artNetPort);
-    QTRY_VERIFY_WITH_TIMEOUT(spyFrame.count() >= 2, 1500);
-    QCOMPARE(spyFrame.at(1).at(0).toLongLong(), qint64(120));
-    QCOMPARE(spyFrame.at(1).at(1).toLongLong(), qint64(4000000));
-
-    engine.stop();
-    sender.close();
-
-    ArtRecStorage storage;
-    QVERIFY(storage.open(cfg.outputFilePath));
-    StorageFrame frame;
-    QVERIFY(storage.readNextFrame(frame));
-    QCOMPARE(frame.frameIndex, qint64(30));
-    QCOMPARE(frame.timestampUs, qint64(1000000));
-    QVERIFY(storage.readNextFrame(frame));
-    QCOMPARE(frame.frameIndex, qint64(120));
-    QCOMPARE(frame.timestampUs, qint64(4000000));
-    QVERIFY(!storage.readNextFrame(frame));
     storage.close();
 }
 
@@ -3010,7 +2691,7 @@ void TestSyncClockIntegration::test_recorderEngine_publicGetters_consistency() {
 
 // ============================================================
 // L42: start() 重入保护
-// 覆盖: start() 开头判断 m_state == Recording/Paused → return false
+// 覆盖: start() 开头判断 m_state == Recording → return false
 //       现有录制不受影响 (state 仍 Recording, 帧继续写)
 // ============================================================
 void TestSyncClockIntegration::test_recorderEngine_startReentry_returnsFalseKeepsRecording() {
@@ -3052,56 +2733,6 @@ void TestSyncClockIntegration::test_recorderEngine_startReentry_returnsFalseKeep
     // 第二个文件不应被创建
     QVERIFY2(!QFile::exists(cfg2.outputFilePath),
              "重入 start 不应创建第二个输出文件");
-}
-
-// ============================================================
-// L43: pause()/resume() 在错误状态下为 no-op
-// 覆盖: pause() 要求 Recording, resume() 要求 Paused
-//       状态不匹配时直接返回, 不发出 stateChanged
-// ============================================================
-void TestSyncClockIntegration::test_recorderEngine_pauseResume_noopOnWrongState() {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-
-    RecorderEngine engine;
-    QSignalSpy spyState(&engine, &RecorderEngine::stateChanged);
-    QSignalSpy spyFrame(&engine, &RecorderEngine::frameRecorded);
-
-    RecorderEngine::Config cfg;
-    cfg.outputFilePath = dir.path() + "/noop.artrec";
-    cfg.frameRate = 30;
-    cfg.syncSource = RecorderEngine::SyncSource::InternalClock;
-    cfg.universes = { encodeUniverse(0, 0, 1) };
-    cfg.artNetPort = 26748;
-    QVERIFY(engine.start(cfg));
-    QCOMPARE(engine.state(), RecordState::Recording);
-    const int stateCountAfterStart = spyState.count();
-
-    // (1) Recording 状态下调 resume() → no-op
-    engine.resume();
-    QCOMPARE(engine.state(), RecordState::Recording);
-    QCOMPARE(spyState.count(), stateCountAfterStart);   // 无新 stateChanged
-
-    // (2) Recording 状态下调 pause() → 进入 Paused (唯一有效路径)
-    engine.pause();
-    QCOMPARE(engine.state(), RecordState::Paused);
-    const int stateCountAfterPause = spyState.count();
-    QVERIFY(stateCountAfterPause > stateCountAfterStart);
-
-    // (3) Paused 状态下调 pause() → no-op
-    engine.pause();
-    QCOMPARE(engine.state(), RecordState::Paused);
-    QCOMPARE(spyState.count(), stateCountAfterPause);   // 无新 stateChanged
-
-    // (4) Paused 状态下调 resume() → 回到 Recording
-    engine.resume();
-    QCOMPARE(engine.state(), RecordState::Recording);
-
-    // 录制仍能继续产生帧
-    QTRY_VERIFY_WITH_TIMEOUT(spyFrame.count() >= 1, 2000);
-
-    engine.stop();
-    QCOMPARE(engine.state(), RecordState::Stopped);
 }
 
 // ============================================================
@@ -3194,7 +2825,17 @@ void TestSyncClockIntegration::test_recorderEngine_maxDurationUs_autoStopsAndFin
     ArtRecStorage storage;
     QVERIFY(storage.open(cfg.outputFilePath));
     QCOMPARE(storage.meta().totalFrames, quint32(totalFrames));
-    QCOMPARE(storage.meta().totalDurationUs, totalDurationUs);
+    // v2 总时长由首末帧 SMPTE 派生；时钟准备耗时和停止检查延迟不属于文件时长
+    StorageFrame firstFrame, lastFrame;
+    QVERIFY(storage.readNextFrame(firstFrame));
+    lastFrame = firstFrame;
+    while (storage.readNextFrame(lastFrame)) {}
+    // 首末帧分别换算微秒与帧差一次性换算之间最多有 1us 的整数舍入差
+    QVERIFY2(qAbs(qint64(storage.meta().totalDurationUs)
+                  - (lastFrame.timestampUs - firstFrame.timestampUs)) <= 1,
+             QString("文件时长=%1us, 首末帧差=%2us")
+                 .arg(storage.meta().totalDurationUs)
+                 .arg(lastFrame.timestampUs - firstFrame.timestampUs).toUtf8());
     storage.close();
 }
 
@@ -3290,60 +2931,6 @@ void TestSyncClockIntegration::test_recorderEngine_loopingTcFile_rollbackFramesS
 }
 
 // ============================================================
-// L48: stop() 从 Paused 状态触发 finalize
-// 覆盖: stop() 不要求 state==Recording, Paused 下也应正确 finalize
-//       验证 recordingFinished 参数 = 暂停前已录帧数
-// ============================================================
-void TestSyncClockIntegration::test_recorderEngine_stopFromPaused_finalizesCorrectly() {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-
-    RecorderEngine engine;
-    QSignalSpy spyFrame(&engine, &RecorderEngine::frameRecorded);
-    QSignalSpy spyFinish(&engine, &RecorderEngine::recordingFinished);
-    QSignalSpy spyState(&engine, &RecorderEngine::stateChanged);
-
-    RecorderEngine::Config cfg;
-    cfg.outputFilePath = dir.path() + "/stop_paused.artrec";
-    cfg.frameRate = 30;
-    cfg.syncSource = RecorderEngine::SyncSource::InternalClock;
-    cfg.universes = { encodeUniverse(0, 0, 1) };
-    cfg.artNetPort = 26754;
-    QVERIFY(engine.start(cfg));
-
-    // 录几帧后暂停
-    QTRY_VERIFY_WITH_TIMEOUT(spyFrame.count() >= 2, 2000);
-    const int framesBeforePause = spyFrame.count();
-
-    engine.pause();
-    QCOMPARE(engine.state(), RecordState::Paused);
-
-    // 暂停期间 frameRecorded 不应再增加
-    const int framesAfterPause = spyFrame.count();
-    QTest::qWait(200);
-    QCOMPARE(spyFrame.count(), framesAfterPause);
-
-    // 从 Paused 状态 stop → 应 finalize 并 emit recordingFinished
-    engine.stop();
-    QCOMPARE(engine.state(), RecordState::Stopped);
-
-    QVERIFY2(spyFinish.count() >= 1, "从 Paused 状态 stop 应触发 recordingFinished");
-    const qint64 totalFrames = spyFinish.at(0).at(0).toLongLong();
-    QCOMPARE(totalFrames, qint64(framesBeforePause));   // 暂停后没新帧
-    QVERIFY(totalFrames >= 2);
-
-    // 状态序列最后一个应为 Stopped
-    RecordState lastState = static_cast<RecordState>(spyState.last().at(0).toInt());
-    QCOMPARE(lastState, RecordState::Stopped);
-
-    // 文件帧数与 totalFrames 一致
-    ArtRecStorage storage;
-    QVERIFY(storage.open(cfg.outputFilePath));
-    QCOMPARE(storage.meta().totalFrames, quint32(totalFrames));
-    storage.close();
-}
-
-// ============================================================
 // L49: 自动停止后再显式 stop() — 状态守卫应拦住, 不重复 finalize
 // 覆盖: stop() 开头 if (m_state == Idle || Stopped) return;
 // ============================================================
@@ -3385,7 +2972,18 @@ void TestSyncClockIntegration::test_recorderEngine_stopAfterAutoStop_singleFinis
     ArtRecStorage storage;
     QVERIFY(storage.open(cfg.outputFilePath));
     QCOMPARE(storage.meta().totalFrames, quint32(frames));
-    QCOMPARE(storage.meta().totalDurationUs, durUs);
+    QVERIFY(durUs >= 400000);
+    // v2 总时长由首末帧 SMPTE 派生；时钟准备耗时和停止检查延迟不属于文件时长
+    StorageFrame firstFrame, lastFrame;
+    QVERIFY(storage.readNextFrame(firstFrame));
+    lastFrame = firstFrame;
+    while (storage.readNextFrame(lastFrame)) {}
+    // 首末帧分别换算微秒与帧差一次性换算之间最多有 1us 的整数舍入差
+    QVERIFY2(qAbs(qint64(storage.meta().totalDurationUs)
+                  - (lastFrame.timestampUs - firstFrame.timestampUs)) <= 1,
+             QString("文件时长=%1us, 首末帧差=%2us")
+                 .arg(storage.meta().totalDurationUs)
+                 .arg(lastFrame.timestampUs - firstFrame.timestampUs).toUtf8());
     storage.close();
 }
 
@@ -3499,11 +3097,11 @@ void TestSyncClockIntegration::test_recorderEngine_29fps_artNetTC_headerFormatMa
     engine.stop();
     sender.close();
 
-    // header: frameRate=29, timeCodeFormat=2 (29fps), timeCodeType=1 (ArtNetTC)
+    // header: frameRate=29, timeCodeFormat=3 (30fps 档位), timeCodeType=1 (ArtNetTC)
     ArtRecReader reader;
     QVERIFY(reader.open(cfg.outputFilePath));
     QCOMPARE(reader.header().frameRate, quint16(29));
-    QCOMPARE(reader.header().timeCodeFormat, quint8(2));
+    QCOMPARE(reader.header().timeCodeFormat, quint8(3));
     QCOMPARE(reader.header().timeCodeType, quint8(1));
     reader.close();
 
@@ -3511,7 +3109,8 @@ void TestSyncClockIntegration::test_recorderEngine_29fps_artNetTC_headerFormatMa
     QVERIFY(storage.open(cfg.outputFilePath));
     QCOMPARE(storage.meta().frameRate, quint16(29));
     QCOMPARE(storage.meta().totalFrames, quint32(2));
-    QCOMPARE(storage.meta().totalDurationUs, qint64(1517241));
+    // 总时长按首末帧 SMPTE 在 29fps 下派生: 相差 15 帧
+    QCOMPARE(storage.meta().totalDurationUs, qint64(15 * 1000000LL / 29));
 
     StorageFrame frame;
     QVERIFY(storage.readNextFrame(frame));
@@ -3520,99 +3119,6 @@ void TestSyncClockIntegration::test_recorderEngine_29fps_artNetTC_headerFormatMa
     QCOMPARE(frame.timestampUs, qint64(1517241));
     QVERIFY(!storage.readNextFrame(frame));
     storage.close();
-}
-
-// ============================================================
-// L53: TimecodeFile 播放中暂停, 文件走到 EOF 时仍需自动停止
-// 覆盖: 暂停只丢弃写入, 时钟照常走 → clockFinished → stop() → finalize
-//       recordingFinished 帧数 = 暂停前帧数 (L27 只测了 ArtNetTC 超时路径)
-// ============================================================
-void TestSyncClockIntegration::test_recorderEngine_tcFileEofWhilePaused_autoFinalizes() {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-
-    const QString tcPath = dir.path() + "/paused_eof.tc";
-    QFile f(tcPath);
-    QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
-    f.write("#FPS=30\n");
-    for (int i = 0; i < 30; ++i) {   // 30 行 = 1s @30fps
-        f.write(QString("00:00:00:%1\n").arg(i, 2, 10, QChar('0')).toUtf8());
-    }
-    f.close();
-
-    RecorderEngine engine;
-    QSignalSpy spyFrame(&engine, &RecorderEngine::frameRecorded);
-    QSignalSpy spyFinish(&engine, &RecorderEngine::recordingFinished);
-
-    RecorderEngine::Config cfg;
-    cfg.outputFilePath = dir.path() + "/paused_eof.artrec";
-    cfg.frameRate = 30;
-    cfg.syncSource = RecorderEngine::SyncSource::TimecodeFile;
-    cfg.mediaFilePath = tcPath;
-    cfg.universes = { encodeUniverse(0, 0, 1) };
-    cfg.artNetPort = 26760;
-    QVERIFY(engine.start(cfg));
-
-    // 录到至少 3 帧后暂停
-    QTRY_VERIFY_WITH_TIMEOUT(spyFrame.count() >= 3, 2000);
-    engine.pause();
-    QCOMPARE(engine.state(), RecordState::Paused);
-    const int framesAtPause = spyFrame.count();
-
-    // 时钟继续走完剩余行 → EOF 触发 clockFinished → 自动 finalize
-    QVERIFY2(spyFinish.wait(3000), "暂停期间文件 EOF 应触发 recordingFinished");
-    QCOMPARE(engine.state(), RecordState::Stopped);
-    QCOMPARE(spyFrame.count(), framesAtPause);   // 暂停期间无新帧
-    QCOMPARE(spyFinish.at(0).at(0).toLongLong(), qint64(framesAtPause));
-
-    // 落盘帧数 = 暂停前帧数; 时长 = 最后一行时间码 (29 帧 → 966666us)
-    ArtRecStorage storage;
-    QVERIFY(storage.open(cfg.outputFilePath));
-    QCOMPARE(storage.meta().totalFrames, quint32(framesAtPause));
-    QCOMPARE(storage.meta().totalDurationUs, qint64(966666));
-    storage.close();
-}
-
-// ============================================================
-// L54: statusUpdate 只在 Recording 状态产生
-// 覆盖: onPreviewTick 的 if (m_state != RecordState::Recording) return;
-// ============================================================
-void TestSyncClockIntegration::test_recorderEngine_statusUpdate_onlyWhileRecording() {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-
-    RecorderEngine engine;
-    QSignalSpy spyStatus(&engine, &RecorderEngine::statusUpdate);
-
-    RecorderEngine::Config cfg;
-    cfg.outputFilePath = dir.path() + "/status_state.artrec";
-    cfg.frameRate = 30;
-    cfg.syncSource = RecorderEngine::SyncSource::InternalClock;
-    cfg.universes = { encodeUniverse(0, 0, 1) };
-    cfg.artNetPort = 26761;
-    cfg.previewIntervalMs = 50;
-    QVERIFY(engine.start(cfg));
-
-    QTRY_VERIFY_WITH_TIMEOUT(spyStatus.count() >= 2, 2000);
-
-    // 暂停 → 状态更新冻结
-    engine.pause();
-    QTest::qWait(60);                       // 消化可能已排队的定时器事件
-    const int atPause = spyStatus.count();
-    QTest::qWait(300);
-    QCOMPARE(spyStatus.count(), atPause);
-
-    // 恢复 → 状态更新继续
-    engine.resume();
-    QTRY_VERIFY_WITH_TIMEOUT(spyStatus.count() > atPause, 2000);
-
-    // 停止 → 状态更新冻结
-    engine.stop();
-    QTest::qWait(60);
-    const int atStop = spyStatus.count();
-    QTest::qWait(300);
-    QCOMPARE(spyStatus.count(), atStop);
-    QCOMPARE(engine.state(), RecordState::Stopped);
 }
 
 // ============================================================
@@ -3660,85 +3166,8 @@ void TestSyncClockIntegration::test_recorderEngine_24fps_artNetTC_headerFormatMa
     ArtRecStorage storage;
     QVERIFY(storage.open(cfg.outputFilePath));
     QCOMPARE(storage.meta().totalFrames, quint32(2));
-    QCOMPARE(storage.meta().totalDurationUs, qint64(1500000));
-    storage.close();
-}
-
-// ============================================================
-// L56: 暂停时 writeCurrentFrame 不被调用 → 落盘与转发同时冻结
-// 覆盖: onSyncFrameTick 的 state 守卫拦截了"边录边转发"整条链路
-// ============================================================
-void TestSyncClockIntegration::test_recorderEngine_pauseStopsPassthrough_resumeForwardsLatest() {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-
-    const quint16 forwardPort = freeUdpPort();
-    QVERIFY(forwardPort != 0);
-    QUdpSocket rx;
-    QVERIFY(rx.bind(QHostAddress("127.0.0.1"), forwardPort));
-
-    OutputTargetConfig target;
-    target.type = OutputType::ArtNet;
-    target.artNetIp = "127.0.0.1";
-    target.artNetPort = forwardPort;
-    target.enabled = true;
-
-    const quint16 uni1 = encodeUniverse(0, 0, 1);
-
-    RecorderEngine engine;
-    QSignalSpy spyFrame(&engine, &RecorderEngine::frameRecorded);
-
-    RecorderEngine::Config cfg;
-    cfg.outputFilePath = dir.path() + "/pause_fwd.artrec";
-    cfg.frameRate = 30;
-    cfg.syncSource = RecorderEngine::SyncSource::MidiMTC;
-    cfg.universes = { uni1 };
-    cfg.artNetPort = 26764;
-    cfg.enablePassthrough = true;
-    cfg.outputTargets = { target };
-    QVERIFY(engine.start(cfg));
-
-    QUdpSocket sender;
-    QVERIFY(sender.bind(QHostAddress("0.0.0.0"), quint16(0)));
-
-    // 第一帧: DMX=0x44 → tick 落盘 + 转发
-    const QByteArray dmxA(512, char(0x44));
-    sender.writeDatagram(makeArtDmxPacket(uni1, dmxA), QHostAddress("127.0.0.1"), cfg.artNetPort);
-    QTest::qWait(120);
-    for (auto q : makeMtcQF(0, 0, 1, 0)) engine.injectMidiMtcQuarterFrame(q);
-    QCOMPARE(spyFrame.count(), 1);
-    QTRY_VERIFY_WITH_TIMEOUT(rx.hasPendingDatagrams(), 2000);
-    QCOMPARE(rx.receiveDatagram().data().mid(19, 512), dmxA);
-
-    // 暂停: 新 DMX=0x77 + tick → 既不落盘也不转发
-    engine.pause();
-    const QByteArray dmxB(512, char(0x77));
-    sender.writeDatagram(makeArtDmxPacket(uni1, dmxB), QHostAddress("127.0.0.1"), cfg.artNetPort);
-    QTest::qWait(120);
-    for (auto q : makeMtcQF(0, 0, 2, 0)) engine.injectMidiMtcQuarterFrame(q);
-    QTest::qWait(200);
-    QCOMPARE(spyFrame.count(), 1);
-    QVERIFY2(!rx.hasPendingDatagrams(), "暂停期间不应出现转发包");
-
-    // 恢复: 下一 tick 使用最新缓存 0x77 落盘并转发
-    engine.resume();
-    for (auto q : makeMtcQF(0, 0, 3, 0)) engine.injectMidiMtcQuarterFrame(q);
-    QCOMPARE(spyFrame.count(), 2);
-    QTRY_VERIFY_WITH_TIMEOUT(rx.hasPendingDatagrams(), 2000);
-    QCOMPARE(rx.receiveDatagram().data().mid(19, 512), dmxB);
-
-    engine.stop();
-    sender.close();
-    rx.close();
-
-    ArtRecStorage storage;
-    QVERIFY(storage.open(cfg.outputFilePath));
-    StorageFrame frame;
-    QVERIFY(storage.readNextFrame(frame));
-    QCOMPARE(frame.universeData.value(0), dmxA);   // key = universe 下标
-    QVERIFY(storage.readNextFrame(frame));
-    QCOMPARE(frame.universeData.value(0), dmxB);
-    QCOMPARE(storage.meta().totalFrames, quint32(2));
+    // 首末帧 SMPTE 相差 12 帧 @24fps
+    QCOMPARE(storage.meta().totalDurationUs, qint64(500000));
     storage.close();
 }
 

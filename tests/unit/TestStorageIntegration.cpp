@@ -106,7 +106,6 @@ private slots:
 
     // ====== L4: Seek 集成 ======
     void test_seekAfterEngineRecord_artrecStorage();
-    void test_seekMultiSeek();
 
     // ====== L5: 真实 DMX 跨格式保真 ======
     void test_realDmxValues_preservedAcrossFormats();
@@ -485,61 +484,6 @@ void TestStorageIntegration::test_seekAfterEngineRecord_artrecStorage() {
     QVERIFY(fmt.isValid());
     QVERIFY(fmt.meta().totalFrames > 0);
     fmt.close();
-}
-
-void TestStorageIntegration::test_seekMultiSeek() {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-
-    StorageMeta meta; meta.frameRate = 30; meta.universeCount = 1;
-    auto unis = makeUniverses(1);
-    auto frames = makeFrames(10, 1);
-
-    QString artrecPath = dir.path() + "/seek10.artrec";
-    QString jsonPath   = dir.path() + "/seek10.json";
-    QString xmlPath    = dir.path() + "/seek10.xml";
-
-    // artrec
-    ArtRecStorage ar;
-    QVERIFY(ar.create(artrecPath, meta, unis));
-    for(const auto &f : frames) QVERIFY(ar.writeFrame(f));
-    QVERIFY(ar.finalize(frames.size(), frames.last().timestampUs));
-    ar.close();
-
-    // artrec → json
-    JsonStorage js;
-    QVERIFY(ar.open(artrecPath));
-    QVERIFY(js.create(jsonPath, ar.meta(), ar.universes()));
-    StorageFrame fr;
-    while(ar.readNextFrame(fr)) QVERIFY(js.writeFrame(fr));
-    QVERIFY(js.finalize(ar.meta().totalFrames, ar.meta().totalDurationUs));
-    ar.close(); js.close();
-
-    // JsonStorage seek 验证
-    QVERIFY(js.open(jsonPath));
-    QVERIFY(js.seekToFrame(5));
-    QVERIFY(js.readNextFrame(fr));
-    QCOMPARE(fr.frameIndex, qint64(5));
-    QVERIFY(js.seekToFrame(0));
-    QVERIFY(js.readNextFrame(fr));
-    QCOMPARE(fr.frameIndex, qint64(0));
-    QVERIFY(js.seekToFrame(9));
-    QVERIFY(js.readNextFrame(fr));
-    QCOMPARE(fr.frameIndex, qint64(9));
-    js.close();
-
-    // XmlStorage seek 验证
-    XmlStorage xs;
-    QVERIFY(xs.create(xmlPath, meta, unis));
-    for(const auto &f : frames) QVERIFY(xs.writeFrame(f));
-    QVERIFY(xs.finalize(frames.size(), frames.last().timestampUs));
-    xs.close();
-
-    QVERIFY(xs.open(xmlPath));
-    QVERIFY(xs.seekToFrame(3));
-    QVERIFY(xs.readNextFrame(fr));
-    QCOMPARE(fr.frameIndex, qint64(3));
-    xs.close();
 }
 
 // ============================================================

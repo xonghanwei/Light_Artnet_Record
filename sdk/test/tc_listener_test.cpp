@@ -101,11 +101,12 @@ int main(int argc, char **argv) {
             if (rx.readDatagram(p.data(), p.size()) < 0) break;
             ++packets;
             const auto *d = reinterpret_cast<const uchar*>(p.constData());
-            if (p.size() < 530 || std::memcmp(p.constData(), "Art-Net\0", 8) != 0
+            // 线上格式: d[18]=起始码 0x00, 通道数据自 d[19] 起 (531 字节)
+            if (p.size() < 531 || std::memcmp(p.constData(), "Art-Net\0", 8) != 0
                 || quint16(d[8] | (d[9] << 8)) != 0x5000)
                 ++bad;
             else
-                ch1.insert(int(d[18]));
+                ch1.insert(int(d[19]));
         }
         check("收到回放数据", packets > 0, QString("%1 packets").arg(packets));
         QStringList ch1Text;

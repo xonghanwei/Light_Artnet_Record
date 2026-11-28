@@ -5,6 +5,7 @@
 #include "../protocol/IProtocolSink.h"
 #include <QUdpSocket>
 #include <QHostAddress>
+#include <QSet>
 #include <cstdint>
 
 /**
@@ -27,6 +28,7 @@ public:
     bool isRunning() const override { return m_running; }
     
     bool sendFrame(const LightFrame &frame) override;
+    void blackout() override;
     quint64 framesSent() const override { return m_sentFrames; }
     
     // 多目标
@@ -46,6 +48,7 @@ private:
     bool m_running = false;
     quint8 m_sequence = 0;
     quint64 m_sentFrames = 0;
+    QSet<quint8> m_knownUniverses;
 };
 
 #endif // NPU_SINK_H

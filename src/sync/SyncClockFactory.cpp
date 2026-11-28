@@ -8,7 +8,11 @@
 #endif
 #include "clocks/ArtNetTimeCodeClock.h"
 #include "clocks/MidiMTCClock.h"
+#include "clocks/UdpTimeCodeClock.h"
+#include "clocks/ExternalTimecodeClock.h"
+#ifndef ARTNET_COMPONENT_ONLY
 #include "clocks/TimecodeFileClock.h"
+#endif
 
 SyncClockFactory::SyncClockFactory() {
     m_supported = {
@@ -19,7 +23,11 @@ SyncClockFactory::SyncClockFactory() {
 #endif
         SyncClockType::ArtNetTimeCode,
         SyncClockType::MidiMTC,
+#ifndef ARTNET_COMPONENT_ONLY
         SyncClockType::TimecodeFile,
+#endif
+        SyncClockType::UdpTimeCode,
+        SyncClockType::ExternalTimecode,
     };
 }
 
@@ -37,7 +45,11 @@ ISyncClock *SyncClockFactory::create(SyncClockType type, QObject *parent) {
 #endif
         case SyncClockType::ArtNetTimeCode: return new ArtNetTimeCodeClock(parent);
         case SyncClockType::MidiMTC:        return new MidiMTCClock(parent);
+#ifndef ARTNET_COMPONENT_ONLY
         case SyncClockType::TimecodeFile:   return new TimecodeFileClock(parent);
+#endif
+        case SyncClockType::UdpTimeCode:    return new UdpTimeCodeClock(parent);
+        case SyncClockType::ExternalTimecode: return new ExternalTimecodeClock(parent);
         default: return nullptr;
     }
 }

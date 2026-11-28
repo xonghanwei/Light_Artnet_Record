@@ -4,7 +4,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>ArtNetSdk.dll API 使用文档 · v1.0.0</title>
+<title>ArtNetSdk.dll API 使用文档 · v1.9.0</title>
 <style>
 :root{
   --bg:#f5f7fa; --bg2:#ffffff; --ink:#141821; --muted:#5b6575; --rule:#dde2ea;
@@ -136,7 +136,7 @@ footer{margin-top:70px;padding-top:22px;border-top:1px solid var(--rule);color:v
 <body>
 
 <header class="topbar">
-  <div class="brand"><span class="dot"></span>ArtNetSdk.dll <small>API 使用文档 · v1.0.0</small></div>
+  <div class="brand"><span class="dot"></span>ArtNetSdk.dll <small>API 使用文档 · v1.9.0</small></div>
   <button class="nav-toggle" id="navToggle" aria-label="切换目录">目录</button>
   <div class="search">
     <span style="color:var(--muted)">⌕</span>
@@ -163,6 +163,18 @@ footer{margin-top:70px;padding-top:22px;border-top:1px solid var(--rule);color:v
   <a href="#api-tc-push"><span class="num">6.6</span>时间码（宿主推送）</a>
   <a href="#api-tc-listen"><span class="num">6.7</span>时间码（DLL 监听）</a>
   <a href="#api-selftest"><span class="num">6.8</span>自检</a>
+  <a href="#api-multiport"><span class="num">6.9</span>多端口同步与降级约束</a>
+  <a href="#api-playlist"><span class="num">6.10</span>多节目与协议触发</a>
+  <a href="#api-latrig"><span class="num">6.11</span>LATRIG 联动协议</a>
+  <a href="#fn-latcu-protocol"><span class="num">6.12</span>UDP 时间码协议</a>
+  <a href="#fn-transport"><span class="num">6.13</span>传输控制与播放器同步</a>
+  <a href="#fn-external-input"><span class="num">6.14</span>外部输入与动态文件管理</a>
+  <a href="#fn-material-map"><span class="num">6.15</span>灯光文件 ↔ 素材文件关联表</a>
+  <a href="#fn-cpp-examples"><span class="num">6.16</span>C++ 组件调用示例</a>
+  <a href="#fn-linux"><span class="num">6.17</span>Linux 环境调用示例</a>
+  <a href="#fn-error-callback"><span class="num">6.18</span>统一错误回调</a>
+  <a href="#fn-boundary"><span class="num">6.19</span>边界与降级约定</a>
+  <a href="#fn-read-frames"><span class="num">6.20</span>直接读取文件帧</a>
   <div class="grp">指南</div>
   <a href="#tc-math"><span class="num">7</span>时间码换算规则</a>
   <a href="#workflows"><span class="num">8</span>典型工作流</a>
@@ -177,17 +189,18 @@ footer{margin-top:70px;padding-top:22px;border-top:1px solid var(--rule);color:v
     <h1>ArtNetSdk.dll API 使用文档</h1>
     <p>面向第三方集成的无界面 C 接口：Art-Net / DMX512 输出、<code>.artrec</code> 录制，以及由外部时间码驱动的同步重演。</p>
     <div class="badges">
-      <span class="badge">SDK 1.0.0</span>
+      <span class="badge">SDK 1.9.0</span>
       <span class="badge plain">Qt 5.15.2</span>
       <span class="badge plain">Windows x64</span>
-      <span class="badge plain">C ABI · 32 个导出</span>
+      <span class="badge plain">Linux x86_64</span>
+      <span class="badge plain">C ABI · 94 个导出</span>
       <span class="badge warn">监听模式需 Qt 事件循环</span>
     </div>
   </section>
 
   <!-- ================= 1 ================= -->
   <h2 id="overview"><span class="idx">1</span>概述</h2>
-  <p><code>artnet_sdk.dll</code> 把 Light Artnet Record 的协议能力封装为无界面 C 接口，供第三方程序集成：</p>
+  <p><code>artnet_sdk.dll</code>（Windows）/ <code>artnet_sdk.so</code>（Linux）把 Light Artnet Record 的协议能力封装为无界面 C 接口，供第三方程序集成：</p>
   <div class="table-wrap">
     <table>
       <thead><tr><th>能力</th><th>说明</th></tr></thead>
@@ -195,6 +208,7 @@ footer{margin-top:70px;padding-top:22px;border-top:1px solid var(--rule);color:v
         <tr><td>协议输出</td><td>Art-Net 单播（UDP 6454，512 通道/域）、DMX512 串口（250000 bps，8N2）</td></tr>
         <tr><td>录制</td><td>宿主逐帧推送 DMX 数据与时间戳，生成 <code>.artrec</code> 录制文件</td></tr>
         <tr><td>回放</td><td>打开 <code>.artrec</code>，按外部时间码定位并输出对应帧，实现同步重演</td></tr>
+        <tr><td>多节目</td><td>一次加载多个 <code>.artrec</code>，由联动协议（LATRIG UDP / MIDI Program Change）触发切换播放哪一个</td></tr>
         <tr><td>时间码</td><td>宿主推送（微秒 / SMPTE / 帧号）或 DLL 内建监听（Art-Net TimeCode、MIDI MTC）</td></tr>
         <tr><td>自检</td><td>内置录制 → 回放 → UDP 校验闭环，用于部署验证</td></tr>
       </tbody>
@@ -238,7 +252,7 @@ cmake --build build --target artnet_sdk artnet_sdk_test -j 8
 build\bin\artnet_sdk_test.exe</code></pre>
   <p>预期结尾：</p>
 <pre><code>[PASS] 录制 + 时间码回放自检 — ...
-结果: 10 通过, 0 失败</code></pre>
+结果: 20 通过, 0 失败</code></pre>
 
   <!-- ================= 3 ================= -->
   <h2 id="integration"><span class="idx">3</span>集成方式</h2>
@@ -250,13 +264,14 @@ build\bin\artnet_sdk_test.exe</code></pre>
         <tr><td><code>ArtNetSdk.h</code></td><td>编译期</td></tr>
         <tr><td><code>libartnet_sdk.dll.a</code>（MinGW）</td><td>链接期</td></tr>
         <tr><td><code>artnet_sdk.dll</code></td><td>运行期</td></tr>
+        <tr><td><code>artnet_sdk.so</code>（Linux）</td><td>链接期 + 运行期</td></tr>
         <tr><td>Qt5Core / Qt5Network / Qt5SerialPort / Qt5Xml</td><td>运行期</td></tr>
         <tr><td>libgcc_s_seh-1 / libstdc++-6 / libwinpthread-1</td><td>运行期（MinGW）</td></tr>
-        <tr><td>avcodec-63 / avformat-63 / avutil-61 / swresample-7 / swscale-10</td><td>运行期（FFmpeg）</td></tr>
       </tbody>
     </table>
   </div>
   <p>运行库必须与宿主 exe 同目录，或位于 <code>PATH</code>。可用 <code>windeployqt artnet_sdk.dll</code> 自动收集 Qt/MinGW 运行库。</p>
+  <div class="note">1.2 起 SDK 不再依赖 FFmpeg：DLL 只加载 Qt 与 MinGW 运行库（<code>avcodec/avformat</code> 仅供宿主测试 UI，与 SDK 无关）。</div>
 
   <h3>3.2 MinGW（推荐）</h3>
 <pre><code>add_executable(MyApp main.c)
@@ -276,6 +291,12 @@ FnCreate create = (FnCreate)GetProcAddress(h, "ans_create");</code></pre>
 
   <h3>3.4 运行期定位 DLL</h3>
   <p>Windows 先搜索 exe 所在目录；把 <code>artnet_sdk.dll</code> 与运行库放同一目录即可，无需注册表或环境变量。</p>
+
+  <h3>3.5 Linux</h3>
+<pre><code># .so 文件名无 lib 前缀, 用 -l: 精确指定; rpath 让运行期找到同目录库
+gcc demo.c -o demo -I sdk/include -L build-linux/bin \
+    -Wl,-rpath,'$ORIGIN' -l:artnet_sdk.so</code></pre>
+  <p>也可 <code>dlopen("artnet_sdk.so", RTLD_NOW)</code>。完整构建/依赖/串口权限说明见 <strong>6.17</strong>。</p>
 
   <!-- ================= 4 ================= -->
   <h2 id="threading"><span class="idx">4</span>生命周期与线程模型</h2>
@@ -321,11 +342,21 @@ FnCreate create = (FnCreate)GetProcAddress(h, "ans_create");</code></pre>
 } AnsPlaybackInfo;</code></pre>
   <p><code>frameRateX100</code> 是帧率 ×100：<code>2500</code> = 25 fps，<code>2997</code> = 29.97 fps，<code>5994</code> = 59.94 fps。</p>
 
-  <h3>5.2 时间码源常量</h3>
-<pre><code>#define ANS_TC_SOURCE_ARTNET 1   /* Art-Net TimeCode, OpCode 0x0D00 (UDP) */
-#define ANS_TC_SOURCE_MTC    2   /* MIDI Time Code (quarter-frame / full-frame) */</code></pre>
+  <h3>5.2 AnsDmxPortStatus（1.1 新增）</h3>
+<pre><code>typedef struct AnsDmxPortStatus {
+    char      port[32];       /* 串口名, 如 "COM3" (UTF-8, 以 \0 结尾) */
+    int       open;           /* 1 = 串口当前已打开 */
+    long long framesSent;     /* 该端口累计已上线帧数 */
+    int       boundUniverse;  /* 绑定的 Universe (15 位编码); -1 = 未绑定/不过滤 */
+} AnsDmxPortStatus;</code></pre>
 
-  <h3>5.3 Universe 编码</h3>
+  <h3>5.3 时间码源常量</h3>
+<pre><code>#define ANS_TC_SOURCE_ARTNET 1   /* Art-Net TimeCode, OpCode 0x0D00 (UDP) */
+#define ANS_TC_SOURCE_MTC    2   /* MIDI Time Code (quarter-frame / full-frame) */
+#define ANS_TC_SOURCE_UDP    3   /* 约定 UDP 时间码: JSON / LATCU / SysEx */
+#define ANS_TC_SOURCE_EXTERNAL 4 /* 进程内推送: ans_submit_timecode_frame (1.3) */</code></pre>
+
+  <h3>5.4 Universe 编码</h3>
   <p>Universe 使用 Art-Net 15 位编码：<code>(net &lt;&lt; 8) | (subnet &lt;&lt; 4) | universe</code>，取值 <code>0–32767</code>。</p>
   <div class="table-wrap">
     <table>
@@ -338,9 +369,34 @@ FnCreate create = (FnCreate)GetProcAddress(h, "ans_create");</code></pre>
     </table>
   </div>
 
+  <h3>5.5 触发源常量（1.2 新增）</h3>
+<pre><code>#define ANS_TRIGGER_SOURCE_UDP  1   /* UDP 监听 LATRIG 包, param = 端口 (0 → 6460) */
+#define ANS_TRIGGER_SOURCE_MIDI 2   /* MIDI Program Change, param = 设备索引 (-1 → 自动) */</code></pre>
+
+  <h3>5.6 AnsFrameInfo / AnsEndpointHeader（1.8 新增）</h3>
+<pre><code>typedef struct AnsFrameInfo {
+    long long timestampUs;    /* 帧时间戳（微秒） */
+    int       protocol;       /* 0=ArtNet 1=Dmx512 2=Sacn */
+    int       endpointCount;  /* 本帧端点数量 */
+    int       dataLength;     /* 本帧数据区总字节（含端点头） */
+    int       hours;          /* SMPTE 时 */
+    int       minutes;        /* SMPTE 分 */
+    int       seconds;        /* SMPTE 秒 */
+    int       frames;         /* SMPTE 帧 */
+    int       dropFrame;      /* 旧文件丢帧标志；归一化文件为 0 */
+} AnsFrameInfo;
+
+typedef struct AnsEndpointHeader {
+    int endpointIndex;  /* 端点表下标 */
+    int protocol;       /* 0=ArtNet 1=Dmx512 2=Sacn */
+    int address;        /* Art-Net 编码 universe / DMX 端口号 / sACN universe */
+    int length;         /* 后续数据字节数 */
+} AnsEndpointHeader;</code></pre>
+  <p>每帧数据区为 <code>AnsEndpointHeader × endpointCount</code> 与对应数据依次排列；批量读取时按 <code>infos[i].dataLength</code> 逐帧切分。</p>
+
   <!-- ================= 6 ================= -->
   <h2 id="api"><span class="idx">6</span>API 参考</h2>
-  <p>下文中“帧”指 <code>.artrec</code> 文件内的帧序号（从 0 开始）。点击任意函数名可直接跳转到其条目。</p>
+  <p>下文中“帧”指 <code>.artrec</code> 文件内的帧序号（从 0 开始）。以下索引与 <code>ArtNetSdk.h</code> 的 94 个导出声明一致；点击函数名跳转到对应条目或集中说明章节。</p>
   <div class="empty" id="emptyHint">没有匹配的函数，换个关键词试试。</div>
   <div class="index-grid" id="fnIndex">
     <a href="#fn-ans_version">ans_version<span class="g">6.1</span></a>
@@ -350,17 +406,33 @@ FnCreate create = (FnCreate)GetProcAddress(h, "ans_create");</code></pre>
     <a href="#fn-ans_last_error">ans_last_error<span class="g">6.1</span></a>
     <a href="#fn-ans_add_artnet_target">ans_add_artnet_target<span class="g">6.2</span></a>
     <a href="#fn-ans_add_dmx512_target">ans_add_dmx512_target<span class="g">6.2</span></a>
+    <a href="#fn-ans_add_dmx512_target_ex">ans_add_dmx512_target_ex<span class="g">6.2</span></a>
+    <a href="#fn-ans_advance_timecode">ans_advance_timecode<span class="g">6.2</span></a>
+    <a href="#fn-ans_blackout">ans_blackout<span class="g">6.2</span></a>
+    <a href="#fn-ans_playback_universes">ans_playback_universes<span class="g">6.2</span></a>
+    <a href="#api-output">ans_set_playback_universe_filter<span class="g">6.2</span></a>
+    <a href="#api-output">ans_clear_playback_universe_filter<span class="g">6.2</span></a>
+    <a href="#fn-ans_has_capability">ans_has_capability<span class="g">6.2</span></a>
+    <a href="#fn-ans_dmx_port_status">ans_dmx_port_status<span class="g">6.2</span></a>
+    <a href="#fn-dmx-degrade">ans_set_dmx_degrade<span class="g">6.2</span></a>
+    <a href="#fn-dmx-degrade">ans_dmx_output_mode<span class="g">6.2</span></a>
+    <a href="#fn-dmx-degrade">ans_set_dmx_backup_port<span class="g">6.2</span></a>
+    <a href="#fn-dmx-degrade">ans_dmx_backup_port<span class="g">6.2</span></a>
+    <a href="#fn-dmx-degrade">ans_dmx_degraded_universes<span class="g">6.2</span></a>
     <a href="#fn-ans_clear_targets">ans_clear_targets<span class="g">6.2</span></a>
     <a href="#fn-ans_start_outputs">ans_start_outputs<span class="g">6.2</span></a>
     <a href="#fn-ans_stop_outputs">ans_stop_outputs<span class="g">6.2</span></a>
     <a href="#fn-ans_send_dmx">ans_send_dmx<span class="g">6.3</span></a>
     <a href="#fn-ans_packets_sent">ans_packets_sent<span class="g">6.3</span></a>
     <a href="#fn-ans_start_recording">ans_start_recording<span class="g">6.4</span></a>
+    <a href="#fn-ans_start_recording">ans_start_recording_ex<span class="g">6.4</span></a>
     <a href="#fn-ans_record_frame">ans_record_frame<span class="g">6.4</span></a>
+    <a href="#fn-ans_record_frame">ans_record_packet<span class="g">6.4</span></a>
     <a href="#fn-ans_stop_recording">ans_stop_recording<span class="g">6.4</span></a>
     <a href="#fn-ans_recorded_frames">ans_recorded_frames<span class="g">6.4</span></a>
     <a href="#fn-ans_open_recording">ans_open_recording<span class="g">6.5</span></a>
     <a href="#fn-ans_reset_playback">ans_reset_playback<span class="g">6.5</span></a>
+    <a href="#fn-ans_set_playback_paused">ans_set_playback_paused<span class="g">6.5</span></a>
     <a href="#fn-ans_current_frame">ans_current_frame<span class="g">6.5</span></a>
     <a href="#fn-ans_total_frames">ans_total_frames<span class="g">6.5</span></a>
     <a href="#fn-ans_frames_sent">ans_frames_sent<span class="g">6.5</span></a>
@@ -373,8 +445,54 @@ FnCreate create = (FnCreate)GetProcAddress(h, "ans_create");</code></pre>
     <a href="#fn-ans_set_timecode_offset">ans_set_timecode_offset<span class="g">6.6</span></a>
     <a href="#fn-ans_start_timecode_listener">ans_start_timecode_listener<span class="g">6.7</span></a>
     <a href="#fn-ans_stop_timecode_listener">ans_stop_timecode_listener<span class="g">6.7</span></a>
+    <a href="#fn-ans_submit_timecode_frame">ans_submit_timecode_frame<span class="g">6.7</span></a>
     <a href="#fn-ans_selftest">ans_selftest<span class="g">6.8</span></a>
     <a href="#fn-ans_selftest_result">ans_selftest_result<span class="g">6.8</span></a>
+    <a href="#fn-ans_playlist_clear">ans_playlist_clear<span class="g">6.10</span></a>
+    <a href="#fn-ans_playlist_add">ans_playlist_add<span class="g">6.10</span></a>
+    <a href="#fn-ans_playlist_count">ans_playlist_count<span class="g">6.10</span></a>
+    <a href="#fn-ans_playlist_current">ans_playlist_current<span class="g">6.10</span></a>
+    <a href="#fn-ans_playlist_select">ans_playlist_select<span class="g">6.10</span></a>
+    <a href="#fn-ans_playlist_next">ans_playlist_next<span class="g">6.10</span></a>
+    <a href="#fn-ans_playlist_next">ans_playlist_prev<span class="g">6.10</span></a>
+    <a href="#fn-ans_playlist_path">ans_playlist_path<span class="g">6.10</span></a>
+    <a href="#fn-ans_playlist_find">ans_playlist_find<span class="g">6.10</span></a>
+    <a href="#fn-ans_playlist_select_name">ans_playlist_select_name<span class="g">6.10</span></a>
+    <a href="#fn-ans_bind_trigger">ans_bind_trigger<span class="g">6.10</span></a>
+    <a href="#fn-ans_clear_triggers">ans_clear_triggers<span class="g">6.10</span></a>
+    <a href="#fn-ans_trigger_count">ans_trigger_count<span class="g">6.10</span></a>
+    <a href="#fn-ans_trigger_at">ans_trigger_at<span class="g">6.10</span></a>
+    <a href="#fn-ans_deliver_trigger">ans_deliver_trigger<span class="g">6.10</span></a>
+    <a href="#fn-ans_deliver_trigger_name">ans_deliver_trigger_name<span class="g">6.10</span></a>
+    <a href="#fn-ans_start_trigger_listener">ans_start_trigger_listener<span class="g">6.10</span></a>
+    <a href="#fn-ans_stop_trigger_listener">ans_stop_trigger_listener<span class="g">6.10</span></a>
+    <a href="#fn-transport">ans_play<span class="g">6.13</span></a>
+    <a href="#fn-transport">ans_pause<span class="g">6.13</span></a>
+    <a href="#fn-transport">ans_stop<span class="g">6.13</span></a>
+    <a href="#fn-transport">ans_seek_frame<span class="g">6.13</span></a>
+    <a href="#fn-transport">ans_seek_us<span class="g">6.13</span></a>
+    <a href="#fn-transport">ans_transport_state<span class="g">6.13</span></a>
+    <a href="#fn-transport">ans_transport_position_us<span class="g">6.13</span></a>
+    <a href="#fn-transport">ans_player_event<span class="g">6.13</span></a>
+    <a href="#fn-external-input">ans_playlist_insert<span class="g">6.14</span></a>
+    <a href="#fn-external-input">ans_playlist_remove<span class="g">6.14</span></a>
+    <a href="#fn-external-input">ans_playlist_remove_name<span class="g">6.14</span></a>
+    <a href="#fn-external-input">ans_input_timecode<span class="g">6.14</span></a>
+    <a href="#fn-external-input">ans_input_timecode_smpte<span class="g">6.14</span></a>
+    <a href="#fn-external-input">ans_input_file_index<span class="g">6.14</span></a>
+    <a href="#fn-external-input">ans_input_file_name<span class="g">6.14</span></a>
+    <a href="#fn-material-map">ans_playlist_add_pair<span class="g">6.15</span></a>
+    <a href="#fn-material-map">ans_playlist_add_spec<span class="g">6.15</span></a>
+    <a href="#fn-material-map">ans_playlist_insert_pair<span class="g">6.15</span></a>
+    <a href="#fn-material-map">ans_playlist_set_material<span class="g">6.15</span></a>
+    <a href="#fn-material-map">ans_playlist_material<span class="g">6.15</span></a>
+    <a href="#fn-material-map">ans_material_map_save<span class="g">6.15</span></a>
+    <a href="#fn-material-map">ans_material_map_load<span class="g">6.15</span></a>
+    <a href="#fn-error-callback">ans_set_error_callback<span class="g">6.18</span></a>
+    <a href="#fn-error-callback">ans_set_message_callback<span class="g">6.18</span></a>
+    <a href="#fn-read-frames">ans_read_frames<span class="g">6.20</span></a>
+    <a href="#fn-read-frames">ans_find_frame_by_timecode<span class="g">6.20</span></a>
+    <a href="#fn-read-frames">ans_read_frames_at_timecode<span class="g">6.20</span></a>
   </div>
 
   <!-- ---------- 6.1 ---------- -->
@@ -383,7 +501,7 @@ FnCreate create = (FnCreate)GetProcAddress(h, "ans_create");</code></pre>
   <article class="fn" id="fn-ans_version" data-search="版本 version">
     <div class="fn-head"><h3><code>ans_version</code></h3><span class="fn-tag">无参数</span></div>
     <pre><code>const char* ans_version(void);</code></pre>
-    <p>返回 SDK 版本字符串（如 <code>"1.0.0"</code>），静态常量，无需释放。</p>
+    <p>返回 SDK 版本字符串（当前为 <code>"1.9.0"</code>），静态常量，无需释放。</p>
   </article>
 
   <article class="fn" id="fn-ans_qt_version" data-search="qt 版本">
@@ -443,10 +561,121 @@ FnCreate create = (FnCreate)GetProcAddress(h, "ans_create");</code></pre>
     </table></div>
     <div class="ret"><strong>返回</strong>：目标 ID（&gt;0），失败返回 <code>-1</code>。</div>
     <ul>
-      <li>当前版本同一实例只使用<strong>第一个</strong> DMX512 目标；多串口同时输出暂不支持。</li>
+      <li>1.1.0 起支持多路 DMX512：可多次调用 <code>ans_add_dmx512_target_ex</code>（见下），SDK 内部用同步组同相位提交；</li>
       <li>同一个串口只应添加一次；重复添加会在启动阶段失败或争用端口。</li>
       <li>一个串口同一时刻只能发送一个 Universe 的一帧（约 22.6 ms / 帧）。</li>
       <li>物理层需要能产生 Break 的发送器；普通 RS485 芯片需由驱动/硬件产生 Break，SDK 按标准 250000/8N2 输出。</li>
+    </ul>
+  </article>
+
+  <article class="fn" id="fn-ans_add_dmx512_target_ex" data-search="dmx512 多端口 universe 绑定 串口 1.1">
+    <div class="fn-head"><h3><code>ans_add_dmx512_target_ex</code></h3><span class="fn-tag">1.1 新增</span></div>
+    <pre><code>int ans_add_dmx512_target_ex(ArtNetSdk* sdk, const char* portName,
+                             int baudRate, int encodedUniverse);</code></pre>
+    <div class="table-wrap"><table>
+      <thead><tr><th>参数</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td><code>portName</code></td><td>串口名，如 <code>"COM3"</code></td></tr>
+        <tr><td><code>baudRate</code></td><td><code>&lt;=0</code> 时使用 250000</td></tr>
+        <tr><td><code>encodedUniverse</code></td><td>15 位 Art-Net 编码（<code>net&lt;&lt;8 | subNet&lt;&lt;4 | universe</code>），<code>-1</code> 表示不过滤</td></tr>
+      </tbody>
+    </table></div>
+    <div class="ret"><strong>返回</strong>：目标 ID（&gt;0），失败返回 <code>-1</code>。</div>
+    <p>可多次调用：每个串口只输出绑定的 Universe；节目中没有该 Universe 时向该端口写 0。多路输出由内部同步组按同一节拍提交，不串行排队。</p>
+  </article>
+
+  <article class="fn" id="fn-ans_advance_timecode" data-search="时间码 顺序 推进 advance 1.1">
+    <div class="fn-head"><h3><code>ans_advance_timecode</code></h3><span class="fn-tag">1.1 新增</span></div>
+    <pre><code>int ans_advance_timecode(ArtNetSdk* sdk, long long timestampUs, int fps);</code></pre>
+    <p>与 <code>ans_set_timecode</code> 语义一致（0=已发送，1=重复帧忽略，-1=失败），但目标帧前进且跨度 ≤120 帧时<strong>顺序读取、只提交最后一帧</strong>；回退或跨度较大才定位一次。长节目连续回放应使用本接口。</p>
+  </article>
+
+  <article class="fn" id="fn-ans_blackout" data-search="黑场 清屏 blackout 全零 1.1">
+    <div class="fn-head"><h3><code>ans_blackout</code></h3><span class="fn-tag">1.1 新增</span></div>
+    <pre><code>int ans_blackout(ArtNetSdk* sdk);</code></pre>
+    <p>向当前实例全部已启动输出写入一帧 512 通道全 0，各协议使用自己的数据格式。网络输出覆盖全部目标及已配置/已输出 Universe（无记录时回退 Universe 0），DMX512 覆盖全部串口，NPU 同样经独立 <code>blackout()</code> 发送。返回 <code>0</code> 成功；<code>-1</code> 未创建输出。</p>
+  </article>
+
+  <article class="fn" id="fn-ans_playback_universes" data-search="universe 列表 节目 域 1.1">
+    <div class="fn-head"><h3><code>ans_playback_universes</code></h3><span class="fn-tag">1.1 新增</span></div>
+    <pre><code>int ans_playback_universes(ArtNetSdk* sdk, int* encodedOut, int capacity);</code></pre>
+    <p>读取节目包含的 Universe 编码列表（15 位 Art-Net）。返回节目 Universe 总数；<code>encodedOut</code> 非空时按容量写入；<code>capacity</code> 不足时只写入前 <code>capacity</code> 个；未打开返回 <code>-1</code>。</p>
+  </article>
+
+  <article class="fn" id="fn-ans_has_capability" data-search="能力 探测 capability 版本 1.1">
+    <div class="fn-head"><h3><code>ans_has_capability</code></h3><span class="fn-tag">1.1 新增</span></div>
+    <pre><code>int ans_has_capability(const char* name);</code></pre>
+    <p>返回 <code>1</code> 表示支持。当前能力名：<code>dmx-multi-port</code>、<code>dmx-universe-binding</code>、<code>advance-timecode</code>、<code>blackout</code>、<code>playback-universes</code>、<code>playback-pause</code>、<code>dmx-port-status</code>、<code>playlist</code>、<code>protocol-trigger</code>、<code>udp-timecode</code>、<code>midi-timecode</code>、<code>trigger-by-name</code>、<code>transport-playback</code>、<code>seek</code>、<code>playlist-nav</code>、<code>playlist-select-name</code>、<code>playlist-edit</code>、<code>external-input</code>、<code>material-map</code>。</p>
+  </article>
+
+  <article class="fn" id="fn-ans_dmx_port_status" data-search="端口 状态 查询 串口 status 1.1">
+    <div class="fn-head"><h3><code>ans_dmx_port_status</code></h3><span class="fn-tag">1.1 新增</span></div>
+    <pre><code>int ans_dmx_port_status(ArtNetSdk* sdk, int index, AnsDmxPortStatus* out);</code></pre>
+    <p>逐端口查询 DMX512 输出状态（结构定义见 5.2，能力名 <code>dmx-port-status</code>）。</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>参数</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td><code>index</code></td><td>端口序号（0 起，与添加顺序一致）</td></tr>
+        <tr><td><code>out</code></td><td>输出结构指针；传 <code>NULL</code> 时仅查询端口总数</td></tr>
+      </tbody>
+    </table></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>返回值</th><th>含义</th></tr></thead>
+      <tbody>
+        <tr><td><code>out == NULL</code></td><td>返回 DMX512 端口总数（能力探测/降级判断用；未启动或无 DMX 目标为 <code>0</code>）</td></tr>
+        <tr><td><code>0</code></td><td>成功，已填写 <code>*out</code></td></tr>
+        <tr><td><code>-1</code></td><td><code>index</code> 越界或 <code>sdk</code> 无效</td></tr>
+      </tbody>
+    </table></div>
+    <ul>
+      <li>多端口模式（≥2 路）每路对应一个独立 worker 线程，<code>open</code>/<code>framesSent</code> 反映该线程串口实际状态；</li>
+      <li>单端口模式返回 1 条；串口打开失败时 <code>open=0</code>（可区分"配置了但没发出去"）；</li>
+      <li><code>boundUniverse</code> 为该端口绑定的首个 Universe（旧接口未绑定，返回 <code>-1</code>）。</li>
+    </ul>
+<pre><code>int n = ans_dmx_port_status(sdk, 0, NULL);          // 端口总数
+for (int i = 0; i &lt; n; ++i) {
+    AnsDmxPortStatus st;
+    if (ans_dmx_port_status(sdk, i, &amp;st) == 0)
+        printf("%s open=%d sent=%lld uni=%d\n",
+               st.port, st.open, st.framesSent, st.boundUniverse);
+}</code></pre>
+  </article>
+
+  <article class="fn" id="fn-dmx-degrade" data-search="dmx512 降级 degrad fallback artnet 8000 硬件 串口不足 1.4">
+    <div class="fn-head"><h3>DMX512 硬件不足降级</h3><span class="fn-tag">1.4 新增</span></div>
+    <p>硬件 COM 口不满足配置时的输出边界（能力名 <code>dmx-degrade</code>）：</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>情况</th><th>行为</th></tr></thead>
+      <tbody>
+        <tr><td>没有任何串口可用</td><td>自动改用 Art-Net 输出到 <code>fallbackIp:fallbackPort</code>（默认 <code>255.255.255.255:8000</code>），发送全部 Universe；<code>ans_start_outputs</code> 仍返回 <code>0</code></td></tr>
+        <tr><td>只打开部分串口</td><td>仅已映射的 Universe 输出到串口，其余 Universe 丢弃（不轮转、不串行错发）</td></tr>
+        <tr><td>关闭降级</td><td>串口失败时 <code>ans_start_outputs</code> 返回 <code>-1</code>（1.3 及以前行为）</td></tr>
+      </tbody>
+    </table></div>
+    <p>端口→Universe 映射：绑定域优先；未绑定端口按 Universe 升序领取剩余域；端口不足导致未被领取的域直接丢弃，可用 <code>ans_dmx_degraded_universes</code> 查询。</p>
+<pre><code>#define ANS_DMX_MODE_NORMAL           0
+#define ANS_DMX_MODE_ARTNET_FALLBACK  1
+#define ANS_DMX_MODE_PARTIAL          2
+
+int ans_set_dmx_degrade(ArtNetSdk* sdk, const char* fallbackIp,
+                        int fallbackPort, int enabled);
+int ans_dmx_output_mode(ArtNetSdk* sdk);
+int ans_dmx_degraded_universes(ArtNetSdk* sdk, int* out, int capacity);
+
+/* 备用输出端口 (Art-Net), 组件默认 8000, 启动前可修改 */
+int ans_set_dmx_backup_port(ArtNetSdk* sdk, int port);
+int ans_dmx_backup_port(ArtNetSdk* sdk);</code></pre>
+<pre><code>ans_set_dmx_backup_port(sdk, 8000);                  // 备用端口 (默认即 8000)
+ans_set_dmx_degrade(sdk, "255.255.255.255", 0, 1);   // 端口传 0 表示用备用端口
+ans_add_dmx512_target(sdk, "COM3", 250000);
+if (ans_start_outputs(sdk) == 0) {
+    int mode = ans_dmx_output_mode(sdk);   // 1 = 已降级为 Art-Net 备用端口
+}</code></pre>
+    <ul>
+      <li><code>ans_set_dmx_degrade</code>：<code>fallbackIp=NULL/空</code> → 广播，<code>fallbackPort&lt;=0</code> → 使用当前备用端口，<code>enabled=0</code> 关闭；</li>
+      <li><code>ans_dmx_output_mode</code>：未启动返回 <code>NORMAL</code>，<code>sdk</code> 无效返回 <code>-1</code>；</li>
+      <li><code>ans_dmx_degraded_universes</code>：返回最近一帧被丢弃的 Universe 总数，<code>out=NULL</code> 只查数量；</li>
+      <li><code>ans_set_dmx_backup_port</code> / <code>ans_dmx_backup_port</code>：备用端口机制，默认 <code>8000</code>，<code>port&lt;=0</code> 恢复默认。</li>
     </ul>
   </article>
 
@@ -593,7 +822,26 @@ ans_stop_recording(sdk);</code></pre>
   <article class="fn" id="fn-ans_reset_playback" data-search="复位 回放 reset">
     <div class="fn-head"><h3><code>ans_reset_playback</code></h3></div>
     <pre><code>void ans_reset_playback(ArtNetSdk* sdk);</code></pre>
-    <p>仅把当前帧位置复位为 <code>-1</code>（下一次相同时间码会重新发送该帧）。不改变文件、偏移与统计。</p>
+    <p>仅把当前帧位置复位为 <code>-1</code>（下一次相同时间码会重新发送该帧）。不改变文件、偏移与统计。1.1 起同时清除暂停态。</p>
+  </article>
+
+  <article class="fn" id="fn-ans_set_playback_paused" data-search="暂停 恢复 pause 回放 1.1">
+    <div class="fn-head"><h3><code>ans_set_playback_paused</code></h3><span class="fn-tag">1.1 新增</span></div>
+    <pre><code>int ans_set_playback_paused(ArtNetSdk* sdk, int paused);</code></pre>
+    <div class="table-wrap"><table>
+      <thead><tr><th>参数</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td><code>paused</code></td><td>非 <code>0</code> = 暂停；<code>0</code> = 恢复</td></tr>
+      </tbody>
+    </table></div>
+    <div class="ret"><strong>返回</strong>：<code>0</code> 成功；<code>-1</code> 句柄无效。</div>
+    <ul>
+      <li>暂停期间所有时间码入口（<code>ans_set_timecode</code> / <code>ans_advance_timecode</code> / SMPTE / 帧号 / 内建监听）均返回 <code>1</code> 且不发帧，当前帧位置保持不变；</li>
+      <li>恢复后下一次时间码送入按当前位置正常输出；</li>
+      <li><code>ans_reset_playback</code> 会把当前帧复位为 <code>-1</code> 并清除暂停态。</li>
+    </ul>
+<pre><code>ans_set_playback_paused(sdk, 1);    // 暂停: 时间码继续送入但不出帧
+ans_set_playback_paused(sdk, 0);    // 恢复: 下一次时间码按当前位置输出</code></pre>
   </article>
 
   <article class="fn" id="fn-ans_current_frame" data-search="当前帧 current">
@@ -726,8 +974,11 @@ if (ans_playback_info(sdk, &amp;info) == 0)
       <tbody>
         <tr><td><code>ANS_TC_SOURCE_ARTNET</code></td><td>UDP 监听端口，<code>0</code> → 6454。监听 Art-Net TimeCode（OpCode <code>0x0D00</code>）</td></tr>
         <tr><td><code>ANS_TC_SOURCE_MTC</code></td><td>MIDI 输入设备索引，<code>-1</code> → 第一个可用设备</td></tr>
+        <tr><td><code>ANS_TC_SOURCE_UDP</code></td><td>UDP 时间码监听端口（JSON / LATCU / SysEx），<code>0</code> → 6461（见 6.12）</td></tr>
+        <tr><td><code>ANS_TC_SOURCE_EXTERNAL</code></td><td><code>param</code> 忽略；由 <code>ans_submit_timecode_frame</code> 在进程内推送（见 6.12.4）</td></tr>
       </tbody>
     </table></div>
+    <p>组件的时间码源为 MIDI、UDP 与进程内推送三类，不含音视频/文件时间码。</p>
     <div class="table-wrap"><table>
       <thead><tr><th><code>fps</code></th><th>含义</th></tr></thead>
       <tbody>
@@ -741,7 +992,7 @@ ans_start_timecode_listener(sdk, ANS_TC_SOURCE_ARTNET, 6454, 0);</code></pre>
     <ul>
       <li>Art-Net TimeCode 的 6454 端口若已被其它 Art-Net 程序占用会启动失败；</li>
       <li>监听 2 秒收不到新时间码会把超时信息写入 <code>ans_last_error</code>，收到新时间码后自动恢复；</li>
-      <li>MTC 需要系统存在 MIDI 输入设备。</li>
+      <li>MTC 需要系统存在 MIDI 输入设备；Windows 走 WinMM，Linux 走 ALSA sequencer（需 <code>libasound2-dev</code>，设备索引与 <code>aconnect -l</code> 顺序一致）。</li>
     </ul>
   </article>
 
@@ -749,6 +1000,35 @@ ans_start_timecode_listener(sdk, ANS_TC_SOURCE_ARTNET, 6454, 0);</code></pre>
     <div class="fn-head"><h3><code>ans_stop_timecode_listener</code></h3></div>
     <pre><code>void ans_stop_timecode_listener(ArtNetSdk* sdk);</code></pre>
     <p>停止并释放监听。未启动时调用安全。<code>ans_destroy</code> 会自动调用。</p>
+  </article>
+
+  <article class="fn" id="fn-ans_submit_timecode_frame" data-search="外部推送 第三方 时间码 submit timecode frame material ans_submit_timecode_frame ANS_TC_SOURCE_EXTERNAL 6.7 1.3">
+    <div class="fn-head"><h3><code>ans_submit_timecode_frame</code></h3><span class="fn-tag">1.3 新增</span></div>
+    <pre><code>int ans_submit_timecode_frame(ArtNetSdk* sdk, const char* role, double frameRate,
+                              const char* timecode, const char* material,
+                              int materialIndex, long long ptsUs,
+                              long long wallMsEpoch, long long sequence);</code></pre>
+    <p>进程内直接提交第三方时间码消息（8 字段与 Qt 信号 <code>timecodeFrame</code> 一致），无需走 UDP/MIDI。须先调用 <code>ans_start_timecode_listener(sdk, ANS_TC_SOURCE_EXTERNAL, 0, fps)</code>。</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>参数</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td><code>role</code></td><td>来源标识（可空），如 <code>"host"</code></td></tr>
+        <tr><td><code>frameRate</code></td><td>帧率（可为小数，如 <code>29.97</code>）；<code>&lt;= 0</code> 用监听配置帧率</td></tr>
+        <tr><td><code>timecode</code></td><td>SMPTE <code>HH:MM:SS:FF</code> / <code>HH:MM:SS;FF</code>（可空）</td></tr>
+        <tr><td><code>material</code> / <code>materialIndex</code></td><td>素材名 / 素材库索引；命中关联表（6.15）时自动切换节目</td></tr>
+        <tr><td><code>ptsUs</code></td><td>媒体时间（微秒），<code>&lt; 0</code> 表示未提供</td></tr>
+        <tr><td><code>wallMsEpoch</code></td><td>墙钟毫秒（可传 <code>0</code>）</td></tr>
+        <tr><td><code>sequence</code></td><td>序号；<code>&lt; 0</code> 由组件自动递增</td></tr>
+      </tbody>
+    </table></div>
+    <ul>
+      <li>时间来源优先级：<code>timecode</code> &gt; <code>ptsUs</code>，两者都无效返回 <code>-1</code>；</li>
+      <li>返回 <code>0</code> 已接受；<code>-1</code> 表示监听未启动、监听源不是 <code>ANS_TC_SOURCE_EXTERNAL</code> 或参数无效（原因见 <code>ans_last_error</code>）；</li>
+      <li>与 Qt 信号直连等价：<code>connect(src, &amp;Src::timecodeFrame, clk, &amp;ExternalTimecodeClock::submit)</code>（见 6.12.4）。</li>
+    </ul>
+<pre><code>ans_start_timecode_listener(sdk, ANS_TC_SOURCE_EXTERNAL, 0, 30);
+ans_submit_timecode_frame(sdk, "host", 29.97, "00:06:51:15",
+                          "片头_showcase.mp4", 2, 411729, 0, 1);</code></pre>
   </article>
 
   <!-- ---------- 6.8 ---------- -->
@@ -791,7 +1071,979 @@ ans_start_timecode_listener(sdk, ANS_TC_SOURCE_ARTNET, 6454, 0);</code></pre>
     <p>返回最近一次自检的详情文本（UTF-8），静态缓冲区，下次调用失效。</p>
   </article>
 
+  <!-- ---------- 6.9 ---------- -->
+  <h3 id="api-multiport">6.9 多端口同步与降级约束</h3>
+  <p>1.1 起支持一个实例配置多路 DMX512 串口（<code>ans_add_dmx512_target_ex</code> 多次调用）。集成方必须理解以下同步与降级约束：</p>
+  <div class="callout">
+    <h4>同相位提交</h4>
+    <ul>
+      <li>同一节拍（tick）内多端口必须同相位提交：内部由 <code>DmxSyncGroup</code> 为每路端口分配独立 worker 线程，协调者一次性发布（各口帧数据 + 统一绝对时刻），各线程自旋等待到同一时刻同时触发 BREAK，端口间偏差为<strong>微秒级</strong>；</li>
+      <li><strong>禁止 N 路串行排队发送</strong>：串行逐口发送会让后续端口依次滞后，多路灯具出现可见的"扫出"错位。</li>
+    </ul>
+  </div>
+  <div class="callout">
+    <h4>单口带宽上限</h4>
+    <ul>
+      <li>单路 512 字节帧 @ 250000 bps、8N2（1 起始 + 8 数据 + 2 停止 = 11 bit/字节）一帧上线时间约 <strong>22.6 ms</strong>，即每端口约 <strong>44 Hz</strong> 上限；</li>
+      <li>若串行发送 N 路，第 k 路滞后约 (k-1)×22.6 ms，总吞吐被端口数线性拖垮——这正是采用同步组的原因。</li>
+    </ul>
+  </div>
+  <div class="callout">
+    <h4>能力判定</h4>
+    <p>集成方在启用多路功能前应做运行时探测，任一成立即视为支持：</p>
+    <ul>
+      <li><code>ans_version()</code> 返回 ≥ <code>1.2</code>；</li>
+      <li><code>ans_has_capability("dmx-multi-port")</code>、<code>ans_has_capability("dmx-universe-binding")</code>、<code>ans_has_capability("playback-pause")</code>、<code>ans_has_capability("dmx-port-status")</code>、<code>ans_has_capability("playlist")</code>、<code>ans_has_capability("protocol-trigger")</code>、<code>ans_has_capability("dmx-degrade")</code> 返回 <code>1</code>。</li>
+    </ul>
+  </div>
+  <div class="note">
+    <b>降级行为</b>：宿主配置面板只选 1 个 <code>dmxPorts</code> 时，旧接口（<code>ans_add_dmx512_target</code> + 时间码回放）即可运行，无需任何 1.1 能力；配置多个端口时，第二路起应在 UI 上标注「需组件支持」；能力缺失（旧版 DLL）时<strong>不得静默错发</strong>——宁可只发第一路并明确报错/告警，也不能把多 Universe 数据串行进单口导致相位错乱。运行期可用 <code>ans_dmx_port_status</code> 逐口确认 <code>open</code>/<code>framesSent</code>，发现某路未打开或帧数停滞时上报告警。
+  </div>
+  <div class="note">
+    <b>硬件不足降级（1.4）</b>：无任何串口可用 → 自动改用 Art-Net 输出到备用端口 <code>255.255.255.255:8000</code>（<code>ans_set_dmx_backup_port</code> 可改，默认 8000），<code>ans_start_outputs</code> 返回 <code>0</code>，<code>ans_dmx_output_mode</code> 返回 <code>1</code>；串口不足 → 只输出已映射的域，其余丢弃，模式返回 <code>2</code>，<code>ans_dmx_degraded_universes</code> 查最近丢弃列表。详见 <strong>6.2</strong>「DMX512 硬件不足降级」。
+  </div>
+
+  <!-- ---------- 6.10 ---------- -->
+  <h3 id="api-playlist">6.10 多节目与协议触发（1.2 新增）</h3>
+  <p>一次加载多个 <code>.artrec</code> 节目，由联动协议（LATRIG UDP 或 MIDI Program Change）触发切换到哪一个。能力名：<code>playlist</code>、<code>protocol-trigger</code>。</p>
+  <p>需要按时间码报文里的素材（<code>material</code> / <code>materialIndex</code>）自动选择节目时，须先建立「灯光文件 ↔ 素材文件」关联表，见 <strong>6.15</strong>。</p>
+
+  <article class="fn" id="fn-ans_playlist_clear" data-search="播放列表 清空 playlist clear 1.2">
+    <div class="fn-head"><h3><code>ans_playlist_clear</code></h3><span class="fn-tag">1.2 新增</span></div>
+    <pre><code>void ans_playlist_clear(ArtNetSdk* sdk);</code></pre>
+    <p>清空播放列表并关闭当前回放文件（<code>playbackOpen=false</code>、<code>playlistCurrent=-1</code>），<strong>不停止输出</strong>，也不清空触发绑定。未激活任何节目时调用安全。</p>
+  </article>
+
+  <article class="fn" id="fn-ans_playlist_add" data-search="播放列表 追加 节目 playlist add 1.2">
+    <div class="fn-head"><h3><code>ans_playlist_add</code></h3><span class="fn-tag">1.2 新增</span></div>
+    <pre><code>int ans_playlist_add(ArtNetSdk* sdk, const char* path);</code></pre>
+    <p>追加一个 <code>.artrec</code> 节目文件，成功返回其索引（从 <code>0</code> 起）；<code>path</code> 为空或文件不存在返回 <code>-1</code>。只登记路径，不在此刻打开文件。</p>
+  </article>
+
+  <article class="fn" id="fn-ans_playlist_count" data-search="播放列表 总数 playlist count 1.2">
+    <div class="fn-head"><h3><code>ans_playlist_count</code></h3><span class="fn-tag">1.2 新增</span></div>
+    <pre><code>int ans_playlist_count(ArtNetSdk* sdk);</code></pre>
+    <p>返回节目总数；<code>sdk</code> 无效返回 <code>-1</code>。</p>
+  </article>
+
+  <article class="fn" id="fn-ans_playlist_current" data-search="播放列表 当前 索引 playlist current 1.2">
+    <div class="fn-head"><h3><code>ans_playlist_current</code></h3><span class="fn-tag">1.2 新增</span></div>
+    <pre><code>int ans_playlist_current(ArtNetSdk* sdk);</code></pre>
+    <p>返回当前激活的节目索引；<code>-1</code> 表示无（尚未选择，或选择失败/已清空）。</p>
+  </article>
+
+  <article class="fn" id="fn-ans_playlist_select" data-search="播放列表 激活 选择 playlist select 1.2">
+    <div class="fn-head"><h3><code>ans_playlist_select</code></h3><span class="fn-tag">1.2 新增</span></div>
+    <pre><code>int ans_playlist_select(ArtNetSdk* sdk, int index);</code></pre>
+    <p>激活第 <code>index</code> 个节目：关闭旧文件 → 打开新文件，成功后置 <code>playbackOpen=true</code>、<code>currentFrame=-1</code>、发送计数基线复位、清空错误。返回 <code>0</code>；索引越界、正在录制或文件打开失败返回 <code>-1</code>。</p>
+    <ul>
+      <li><code>tcOffsetUs</code>（时间码基准偏移）与 <code>playbackPaused</code>（暂停态）<strong>保持不变</strong>，不因切节目重置；</li>
+      <li>录制中调用会被拒绝，避免录制/回放争用同一 reader。</li>
+    </ul>
+  </article>
+
+  <article class="fn" id="fn-ans_playlist_next" data-search="播放列表 下一个 上一个 切换 playlist next prev 1.2">
+    <div class="fn-head"><h3><code>ans_playlist_next</code> / <code>ans_playlist_prev</code></h3><span class="fn-tag">1.2 新增</span></div>
+    <pre><code>int ans_playlist_next(ArtNetSdk* sdk);
+int ans_playlist_prev(ArtNetSdk* sdk);</code></pre>
+    <p>切换到下一个 / 上一个节目，<strong>循环</strong>（末尾→首个，首个→末尾）。未选中节目时，<code>next</code> 从索引 0 开始、<code>prev</code> 从最后一个开始。切换前若正在播放，切换成功后自动从新文件头继续播放；否则保持停止态。</p>
+    <p>返回新节目索引（<code>&gt;=0</code>）；播放列表为空或切换失败返回 <code>-1</code>。</p>
+  </article>
+
+  <article class="fn" id="fn-ans_playlist_path" data-search="播放列表 路径 playlist path 1.2">
+    <div class="fn-head"><h3><code>ans_playlist_path</code></h3><span class="fn-tag">1.2 新增</span></div>
+    <pre><code>int ans_playlist_path(ArtNetSdk* sdk, int index, const char** outPath);</code></pre>
+    <p>读取第 <code>index</code> 个节目路径（UTF-8）。<code>outPath == NULL</code> 时仅校验索引。返回 <code>0</code> 成功，<code>-1</code> 越界或 <code>sdk</code> 无效。</p>
+    <div class="note">返回的字符串位于<strong>静态缓冲区</strong>，下一次调用即失效；需要保留请立即拷贝。</div>
+  </article>
+
+  <article class="fn" id="fn-ans_playlist_find" data-search="播放列表 查找 名称 playlist find name 1.2">
+    <div class="fn-head"><h3><code>ans_playlist_find</code></h3><span class="fn-tag">1.2 新增</span></div>
+    <pre><code>int ans_playlist_find(ArtNetSdk* sdk, const char* name);</code></pre>
+    <p>按名称查找节目，<code>name</code> 必须是 <strong>UTF-8</strong> 编码（中文文件名直接传 UTF-8 字节即可）。匹配优先级：</p>
+    <ol>
+      <li>完整路径相等；</li>
+      <li>文件名（basename）相等；</li>
+      <li><strong>不含扩展名</strong>的文件名相等（如 <code>"节目A"</code> 可匹配 <code>"节目A.artrec"</code>）。</li>
+    </ol>
+    <p>匹配前统一做：去首尾空白、Unicode <strong>NFC 归一化</strong>（兼容 macOS 的 NFD 中文/带音调字符）、路径分隔符归一（<code>\</code> 视同 <code>/</code>），并忽略大小写。重名取首个。返回索引（<code>&gt;=0</code>）；未找到或参数无效返回 <code>-1</code>。</p>
+  </article>
+
+  <article class="fn" id="fn-ans_playlist_select_name" data-search="播放列表 按名称 选择 中文 playlist select name 1.2">
+    <div class="fn-head"><h3><code>ans_playlist_select_name</code></h3><span class="fn-tag">1.2 新增</span></div>
+    <pre><code>int ans_playlist_select_name(ArtNetSdk* sdk, const char* name);</code></pre>
+    <p>按名称激活节目（指定当前播放的灯光文件），匹配规则与 <code>ans_playlist_find</code> 完全一致，支持中文文件名。切换前正在播放时，成功后自动从新文件头继续播放；否则保持停止态。返回 <code>0</code> 成功；未找到或打开失败返回 <code>-1</code>（原因写入 <code>ans_last_error</code>）。</p>
+<pre><code>// 中文文件名示例 (C 源文件以 UTF-8 编码保存)
+ans_playlist_add(sdk, "D:/shows/开场灯光.artrec");
+ans_playlist_select_name(sdk, "开场灯光");                  // 省略扩展名也可
+ans_playlist_select_name(sdk, "开场灯光.artrec");            // 文件名
+ans_playlist_select_name(sdk, "D:\\shows\\开场灯光.artrec"); // 完整路径, 反斜杠亦可</code></pre>
+  </article>
+
+  <article class="fn" id="fn-ans_deliver_trigger_name" data-search="触发 文件名 deliver trigger name 1.2">
+    <div class="fn-head"><h3><code>ans_deliver_trigger_name</code></h3><span class="fn-tag">1.2 新增</span></div>
+    <pre><code>int ans_deliver_trigger_name(ArtNetSdk* sdk, const char* name);</code></pre>
+    <p>按文件名直接切换节目（等价于 <code>ans_playlist_find</code> + <code>ans_playlist_select</code>），供宿主桥接自定义协议。</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>返回值</th><th>含义</th></tr></thead>
+      <tbody>
+        <tr><td><code>0</code></td><td>已切换</td></tr>
+        <tr><td><code>1</code></td><td>未找到（同时写 <code>ans_last_error</code>）</td></tr>
+        <tr><td><code>-1</code></td><td>参数无效或打开失败</td></tr>
+      </tbody>
+    </table></div>
+  </article>
+
+  <article class="fn" id="fn-ans_bind_trigger" data-search="触发 绑定 trigger bind 1.2">
+    <div class="fn-head"><h3><code>ans_bind_trigger</code></h3><span class="fn-tag">1.2 新增</span></div>
+    <pre><code>int ans_bind_trigger(ArtNetSdk* sdk, int code, int playlistIndex);</code></pre>
+    <p>绑定「触发码 → 节目索引」，同一 <code>code</code> 重复绑定会覆盖。返回 <code>0</code>；<code>sdk</code> 无效或 <code>playlistIndex</code> 越界返回 <code>-1</code>。</p>
+  </article>
+
+  <article class="fn" id="fn-ans_clear_triggers" data-search="触发 清空 trigger clear 1.2">
+    <div class="fn-head"><h3><code>ans_clear_triggers</code></h3><span class="fn-tag">1.2 新增</span></div>
+    <pre><code>void ans_clear_triggers(ArtNetSdk* sdk);</code></pre>
+    <p>清空全部触发绑定。不影响播放列表与当前节目。</p>
+  </article>
+
+  <article class="fn" id="fn-ans_trigger_count" data-search="触发 条目数 trigger count 1.2">
+    <div class="fn-head"><h3><code>ans_trigger_count</code></h3><span class="fn-tag">1.2 新增</span></div>
+    <pre><code>int ans_trigger_count(ArtNetSdk* sdk);</code></pre>
+    <p>返回绑定条目数；<code>sdk</code> 无效返回 <code>-1</code>。</p>
+  </article>
+
+  <article class="fn" id="fn-ans_trigger_at" data-search="触发 枚举 条目 trigger at 1.2">
+    <div class="fn-head"><h3><code>ans_trigger_at</code></h3><span class="fn-tag">1.2 新增</span></div>
+    <pre><code>int ans_trigger_at(ArtNetSdk* sdk, int i, int* outCode, int* outIndex);</code></pre>
+    <p>读取第 <code>i</code> 条绑定，<code>outCode</code>/<code>outIndex</code> 可为 <code>NULL</code>。条目按触发码<strong>升序</strong>枚举。返回 <code>0</code>；<code>i</code> 越界或 <code>sdk</code> 无效返回 <code>-1</code>。</p>
+  </article>
+
+  <article class="fn" id="fn-ans_deliver_trigger" data-search="触发 投递 deliver trigger 1.2">
+    <div class="fn-head"><h3><code>ans_deliver_trigger</code></h3><span class="fn-tag">1.2 新增</span></div>
+    <pre><code>int ans_deliver_trigger(ArtNetSdk* sdk, int code);</code></pre>
+    <p>宿主直接投递一个触发码（用于自定义协议桥接到本模块）。</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>返回值</th><th>含义</th></tr></thead>
+      <tbody>
+        <tr><td><code>0</code></td><td>命中绑定或索引有效，节目切换成功</td></tr>
+        <tr><td><code>1</code></td><td>既无绑定、也不在节目索引范围内（同时写 <code>ans_last_error</code>）</td></tr>
+        <tr><td><code>-1</code></td><td><code>sdk</code> 无效，或切换节目失败</td></tr>
+      </tbody>
+    </table></div>
+    <p>解析优先级：命中 <code>ans_bind_trigger</code> 绑定 → 绑定节目；否则把 <code>code</code> 当作 0 基节目索引尝试切换。</p>
+  </article>
+
+  <article class="fn" id="fn-ans_start_trigger_listener" data-search="触发 监听 启动 listener trigger udp midi 1.2">
+    <div class="fn-head"><h3><code>ans_start_trigger_listener</code></h3><span class="fn-tag">1.2 新增</span></div>
+    <pre><code>int ans_start_trigger_listener(ArtNetSdk* sdk, int source, int param);</code></pre>
+    <p>启动内建触发监听，返回 <code>0</code> / <code>-1</code>。<strong>不要求已打开节目</strong>——可先启动监听，收到触发包时再切换。重复调用会先停止旧监听。</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th><code>source</code></th><th><code>param</code> 含义</th></tr></thead>
+      <tbody>
+        <tr><td><code>ANS_TRIGGER_SOURCE_UDP</code></td><td>UDP 监听端口，<code>0</code> → <code>6460</code>（绑定 <code>AnyIPv4</code>，允许地址复用）</td></tr>
+        <tr><td><code>ANS_TRIGGER_SOURCE_MIDI</code></td><td>MIDI 输入设备索引，<code>-1</code> → 第一个可用设备（Windows: WinMM；Linux: ALSA sequencer）</td></tr>
+      </tbody>
+    </table></div>
+    <ul>
+      <li>需要 Qt 事件循环（与时间码监听相同）；</li>
+      <li>可与时间码监听并存；但 MIDI 触发监听与 MTC 时间码监听会争用同一 MIDI 输入设备，无法共用。</li>
+      <li>Linux 下需安装 <code>libasound2-dev</code>，并用 <code>aconnect -l</code> 确认存在 MIDI 输入源；设备索引顺序与 <code>aconnect -l</code> 一致。</li>
+    </ul>
+  </article>
+
+  <article class="fn" id="fn-ans_stop_trigger_listener" data-search="触发 监听 停止 stop trigger 1.2">
+    <div class="fn-head"><h3><code>ans_stop_trigger_listener</code></h3><span class="fn-tag">1.2 新增</span></div>
+    <pre><code>void ans_stop_trigger_listener(ArtNetSdk* sdk);</code></pre>
+    <p>停止并释放触发监听（关闭 UDP 套接字 / MIDI 句柄）。未启动时调用安全。<code>ans_destroy</code> 会自动调用。</p>
+  </article>
+
+  <!-- ---------- 6.11 ---------- -->
+  <h3 id="api-latrig">6.11 LATRIG 联动协议（1.2）</h3>
+  <p>DLL 内建 UDP 触发监听所遵循的线上格式。多文件场景下，协议必须能直接指明目标节目，因此提供 <strong>v2（推荐）</strong> 与 <strong>v1（兼容）</strong> 两种报文，均为小端序。</p>
+  <h4>v2（16 + N 字节，推荐）</h4>
+  <div class="table-wrap"><table>
+    <thead><tr><th>偏移</th><th>长度</th><th>类型</th><th>字段</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>0</td><td>8</td><td>char[8]</td><td>magic</td><td>固定 ASCII <code>"LATRIG02"</code>（无 <code>\0</code>）</td></tr>
+      <tr><td>8</td><td>1</td><td>uint8</td><td>kind</td><td><code>0</code> = 按索引，<code>1</code> = 按文件名</td></tr>
+      <tr><td>9</td><td>3</td><td>—</td><td>reserved</td><td>保留，填 0</td></tr>
+      <tr><td>12</td><td>4</td><td>int32</td><td>index</td><td><code>kind=0</code> 时有效；0 基索引，越界忽略</td></tr>
+      <tr><td>16</td><td>N</td><td>char[N]</td><td>name</td><td><code>kind=1</code> 时有效；UTF-8，长度 = 包长 − 16（1..255），可传完整路径或仅文件名</td></tr>
+    </tbody>
+  </table></div>
+  <h4>v1（12 字节，兼容）</h4>
+  <div class="table-wrap"><table>
+    <thead><tr><th>偏移</th><th>长度</th><th>类型</th><th>字段</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>0</td><td>8</td><td>char[8]</td><td>magic</td><td>固定 ASCII <code>"LATRIG01"</code>（无 <code>\0</code>）</td></tr>
+      <tr><td>8</td><td>4</td><td>int32</td><td>code</td><td>触发码：命中绑定则用绑定节目，否则视为 0 基索引</td></tr>
+    </tbody>
+  </table></div>
+  <p>默认端口 <strong>6460</strong>（<code>ans_start_trigger_listener</code> 的 <code>param</code> 传 0 时）。</p>
+  <div class="callout">
+    <h4>处理规则</h4>
+    <ul>
+      <li>v2：<code>kind=0</code> → 直接 <code>ans_playlist_select(index)</code>；<code>kind=1</code> → 按 <code>ans_playlist_find(name)</code> 匹配后切换；</li>
+      <li>v1：<code>code</code> 命中绑定则切到绑定节目；未命中则按 0 基索引尝试；仍越界则写 <code>ans_last_error</code>（不影响运行）；</li>
+      <li>magic/长度不符、索引越界、文件名未找到 → 静默丢弃或仅记错误，播放器保持原状态；</li>
+      <li>文件名匹配规则同 <code>ans_playlist_find</code>：完整路径 / basename / 不含扩展名三者任一相等即命中，支持 UTF-8 中文，做 NFC 归一化与分隔符统一，不区分大小写；重名取首个。</li>
+    </ul>
+  </div>
+  <h4>v2 发送示例（按文件名）</h4>
+<pre><code>const char *name = "show_B.artrec";
+unsigned char pkt[16 + 255];
+memcpy(pkt, "LATRIG02", 8);
+pkt[8] = 1;                       // kind = 文件名
+pkt[9] = pkt[10] = pkt[11] = 0;
+int32_t index = 0;                // kind=1 时忽略
+memcpy(pkt + 12, &index, 4);
+size_t n = strlen(name);
+memcpy(pkt + 16, name, n);
+sendto(sock, (const char*)pkt, 16 + n, 0, (struct sockaddr*)&dst, sizeof(dst));</code></pre>
+  <div class="callout">
+    <h4>MIDI Program Change 映射</h4>
+    <div class="table-wrap"><table>
+      <thead><tr><th>MIDI 消息</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td><code>0xCn pp</code>（status 低 4 位为通道 <code>n</code>，数据字节 <code>pp</code>）</td><td><code>pp</code> 即触发码（<code>0..127</code>）：命中 <code>ans_bind_trigger</code> 绑定则切绑定节目，否则作为 0 基索引切换</td></tr>
+      </tbody>
+    </table></div>
+    <p class="note">MIDI 只能携带索引（Program Number），无法携带文件名；需按文件名触发时请使用 LATRIG v2（<code>kind=1</code>）。</p>
+    <p>两平台统一采用「低字节 = 含通道的 status、次字节 = data1」布局：Windows 直接取 WinMM 的 <code>dwParam1</code>，Linux 由 ALSA <code>snd_midi_event_decode</code> 还原后按同一布局编码。SDK 只取 <code>pp</code> 作为触发码。</p>
+    <h4>MIDI 后端说明</h4>
+    <table><thead><tr><th>平台</th><th>后端</th><th>说明</th></tr></thead><tbody>
+      <tr><td>Windows</td><td>WinMM（<code>midiInOpen</code>, <code>CALLBACK_FUNCTION</code>）</td><td>回调在系统线程，SDK 排队投递回 Qt 线程</td></tr>
+      <tr><td>Linux</td><td>ALSA sequencer（<code>snd_seq</code>）</td><td>独立线程 poll，需 <code>-lasound</code>（仅 Linux 构建时启用）</td></tr>
+      <tr><td>其它</td><td>不支持</td><td><code>ans_start_trigger_listener</code> 返回 <code>-1</code> 并写 <code>ans_last_error</code></td></tr>
+    </tbody></table>
+  </div>
+  <h4>完整流程示例</h4>
+<pre><code>// 1) 一次加载多个节目
+int idxA = ans_playlist_add(sdk, "show_A.artrec");
+int idxB = ans_playlist_add(sdk, "show_B.artrec");
+
+// 2) 绑定触发码 → 节目
+ans_bind_trigger(sdk, 1, idxA);
+ans_bind_trigger(sdk, 2, idxB);
+
+// 3) 启动 LATRIG 监听 (默认 6460)
+ans_start_trigger_listener(sdk, ANS_TRIGGER_SOURCE_UDP, 0);
+
+// 4) 保持 Qt 事件循环; 收到 LATRIG01 包后自动 ans_playlist_select(idx)
+//    宿主也可直接桥接自己的协议:
+//    if (my_protocol_code == 2) ans_deliver_trigger(sdk, 2);</code></pre>
+
+  <article class="fn" id="fn-latcu-protocol" data-search="LATCU UDP 时间码 协议 6.12">
+    <div class="fn-head"><h3>6.12 UDP 时间码协议（JSON 优先 / LATCU 兼容）</h3><span class="fn-tag">1.2 新增</span></div>
+    <p>组件内建 <code>ANS_TC_SOURCE_UDP</code> 监听同一端口，按首字节自动识别三种报文：<code>{</code> 开头为 JSON，<code>0xF0</code> 开头为 MIDI SysEx，<code>LATCU001</code> 开头为二进制。默认端口 <strong>6461</strong>。</p>
+    <h4>6.12.1 JSON 报文（推荐，主机播放器）</h4>
+<pre><code>{
+  "role": "host",
+  "fps": 29.970,
+  "frameIndex": 12345,
+  "ptsUs": 411729,
+  "timecode": "00:06:51:15",
+  "wallMs": 1732600000000,
+  "seq": 12346,
+  "material": "片头_showcase.mp4",
+  "materialIndex": 2
+}</code></pre>
+    <div class="table-wrap"><table>
+      <thead><tr><th>字段</th><th>类型</th><th>必需</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td><code>role</code></td><td>string</td><td>否</td><td>来源标识，<code>"host"</code> 表示主机播放器；网关转发也接受</td></tr>
+        <tr><td><code>fps</code></td><td>number</td><td>否</td><td>帧率，可为小数（<code>29.970</code>）；缺省用监听配置帧率</td></tr>
+        <tr><td><code>frameIndex</code></td><td>int</td><td>否*</td><td>绝对帧号</td></tr>
+        <tr><td><code>ptsUs</code></td><td>int</td><td>否*</td><td>媒体时间（微秒）</td></tr>
+        <tr><td><code>timecode</code></td><td>string</td><td>否*</td><td>SMPTE <code>HH:MM:SS:FF</code>，drop-frame 用 <code>HH:MM:SS;FF</code></td></tr>
+        <tr><td><code>wallMs</code></td><td>int</td><td>否</td><td>墙钟毫秒（发送时刻），可用于延迟统计</td></tr>
+        <tr><td><code>seq</code></td><td>int</td><td>否</td><td>序号，用于去重与乱序丢弃</td></tr>
+        <tr><td><code>material</code></td><td>string</td><td>否</td><td>素材名（UTF-8，可含中文）</td></tr>
+        <tr><td><code>materialIndex</code></td><td>int</td><td>否</td><td>素材库顺序索引</td></tr>
+      </tbody>
+    </table></div>
+    <p><code>*</code> 四者至少提供一个，时间来源优先级：<strong><code>timecode</code> &gt; <code>ptsUs</code> &gt; <code>frameIndex</code></strong>。</p>
+    <p><strong>处理规则</strong></p>
+    <ul>
+      <li>JSON 语法错误或四个时间字段全缺 → 静默丢弃；</li>
+      <li><code>seq</code> 重复或倒退（差值 &lt; 1000）→ 丢弃；倒退 ≥ 1000 视为发送端重启并重新接受；</li>
+      <li><code>material</code> / <code>materialIndex</code> 变化 → <code>UdpTimeCodeClock</code> 发出 <code>materialChanged(material, index)</code>；监听运行中<strong>按关联表（6.15）自动匹配并切换灯光文件</strong>：精确项（索引+名称）&gt; 素材名 &gt; 素材索引 &gt; 旧行为（索引视为播放列表索引）&gt; 素材名匹配灯光文件名；已匹配到当前节目时不重复切换，切换前在播放则从新文件头继续播放；</li>
+      <li>超过 2 秒未收到合法包 → 写 <code>ans_last_error</code> 并结束监听。</li>
+    </ul>
+<pre><code>// 发送示例 (Qt)
+QJsonObject o{
+    {"role", "host"}, {"fps", 29.970}, {"frameIndex", frameIdx},
+    {"ptsUs", ptsUs}, {"timecode", tcStr},
+    {"wallMs", QDateTime::currentMSecsSinceEpoch()}, {"seq", ++seq},
+    {"material", "片头_showcase.mp4"}, {"materialIndex", 2}
+};
+sock.writeDatagram(QJsonDocument(o).toJson(QJsonDocument::Compact),
+                   QHostAddress::LocalHost, 6461);</code></pre>
+    <h4>6.12.2 LATCU 二进制（兼容旧发送端）</h4>
+    <p><strong>小端序</strong>，固定 16 字节：</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>偏移</th><th>长度</th><th>类型</th><th>字段</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>0</td><td>8</td><td>char[8]</td><td>magic</td><td>固定 ASCII <code>"LATCU001"</code>（无 <code>\0</code>）</td></tr>
+        <tr><td>8</td><td>8</td><td>int64</td><td>tcUs</td><td>时间码微秒，<code>&gt;= 0</code>，上限 <code>360000000000</code>（100 小时）</td></tr>
+      </tbody>
+    </table></div>
+    <ul>
+      <li>长度 &lt; 16、magic 不符或 <code>tcUs</code> 越界 → 静默丢弃；</li>
+      <li>合法包按 <code>帧号 = tcUs × fps / 1e6</code> 换算并驱动回放。</li>
+    </ul>
+<pre><code>unsigned char pkt[16];
+memcpy(pkt, "LATCU001", 8);
+int64_t tcUs = 3600LL * 1000000LL;     // 01:00:00:00 基准
+memcpy(pkt + 8, &tcUs, 8);             // 小端平台
+sendto(sock, (const char*)pkt, 16, 0, (struct sockaddr*)&dst, sizeof(dst));</code></pre>
+
+    <h4>6.12.3 MTC / SyncPlayer SysEx（UDP 承载）</h4>
+    <p>同一端口收到 <code>0xF0</code> 开头的报文时按 SysEx 解析；一个数据报可连续拼接多条消息（<code>F0…F7</code>）。</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>报文</th><th>字节序列</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>MTC Full Frame</td><td><code>F0 7F &lt;dev&gt; 01 01 hh mm ss ff F7</code></td><td>标准通用实时 SysEx，专业设备通用</td></tr>
+        <tr><td>SyncPlayer 素材</td><td><code>F0 7D 00 53 50 ver len idxHi idxLo &lt;name…&gt; F7</code></td><td>厂商自定义，携带素材名与素材索引</td></tr>
+      </tbody>
+    </table></div>
+    <ul>
+      <li><strong>MTC</strong>：<code>hh/mm/ss/ff</code> 为 <strong>BCD</strong>；<code>hh</code> 高 2 位为帧率类型（0=24、1=25、2=29.97、3=30）。示例 <code>F0 7F 7E 01 01 06 51 15 0F F7</code> → <code>06:51:15:15</code> @24fps = 第 <code>592215</code> 帧。</li>
+      <li><strong>素材</strong>：<code>ver</code> 版本、<code>len</code> 名称长度（与剩余字节不一致时以剩余字节为准）、<code>idx</code> 素材库顺序；名称按 <strong>UTF-8</strong> 解码（可含中文）。<code>material</code> / <code>materialIndex</code> 变化触发 <code>materialChanged(material, index)</code>。</li>
+      <li>仅含素材消息的数据报<strong>不产生帧</strong>，但会刷新 2 秒超时。</li>
+    </ul>
+
+    <h4>6.12.4 第三方消息接口（进程内，C++ 信号 / C API）</h4>
+    <p>第三方组件若已在进程内以 Qt 信号广播时间码，可直接连接到组件的 <code>ExternalTimecodeClock</code>，无需走 UDP。信号/槽签名<strong>完全一致（8 参数）</strong>：</p>
+<pre><code>void timecodeFrame(const QString &role, double frameRate, const QString &timecode,
+                   const QString &material, int materialIndex,
+                   qint64 ptsUs, qint64 wallMsEpoch, qint64 sequence);</code></pre>
+<pre><code>auto *clk = new ExternalTimecodeClock(this);
+SyncClockConfig cfg;
+cfg.clockType = SyncClockType::ExternalTimecode;
+cfg.frameRate = 30;
+clk->start(cfg);
+
+// 直接消息-槽绑定 (第三方 emit timecodeFrame(...) 即驱动灯光)
+connect(thirdParty, &ThirdPartyPlayer::timecodeFrame,
+        clk, &ExternalTimecodeClock::submit);
+
+// 或手动提交
+clk->submit("host", 29.970, "00:06:51:15", "片头_showcase.mp4", 2,
+            411729, QDateTime::currentMSecsSinceEpoch(), seq);</code></pre>
+    <ul>
+      <li>时间来源优先级：<code>timecode</code>（按 <code>frameRate</code> 解析 SMPTE）&gt; <code>ptsUs</code>；两者都无效则丢弃该消息；</li>
+      <li><code>material</code> / <code>materialIndex</code> 变化时发出 <code>materialChanged(material, index)</code>，并按 <strong>6.15 关联表</strong>匹配切换灯光文件（精确项 &gt; 素材名 &gt; 素材索引，已匹配不重复切换）；仅素材变化、无时间信息时不会产生帧；</li>
+      <li>完整帧再以 <code>timecodeFrame(TimecodeFrame)</code> 发出（字段原样透传，<code>ptsUs</code> 为归一化后的媒体时间），随后发出 <code>frameTick</code>；<code>sequence &lt; 0</code> 时由组件自动递增补全；</li>
+      <li>支持队列连接（<code>TimecodeFrame</code> 已注册元类型），可跨线程投递。</li>
+      <li><strong>C API 等价入口</strong>：<code>ans_start_timecode_listener(sdk, ANS_TC_SOURCE_EXTERNAL, 0, fps)</code> + <code>ans_submit_timecode_frame(...)</code>（见 6.7），无需在宿主内直接使用 C++ 时钟类。</li>
+    </ul>
+  </article>
+
+  <!-- ---------- 6.13 ---------- -->
+  <article class="fn" id="fn-transport" data-search="传输 播放 暂停 停止 定位 seek play pause stop transport player sync 6.13">
+    <div class="fn-head"><h3>6.13 传输控制与播放器同步</h3><span class="fn-tag">1.2 新增</span></div>
+    <p>灯光文件播放提供与媒体播放器一致的四个传输操作。状态机：</p>
+<pre><code>        ans_play                ans_pause
+STOPPED ────────► PLAYING ◄──────────────► PAUSED
+   ▲                 │   ans_play (解除暂停)    ▲
+   │   ans_stop      │                          │
+   └─────────────────┴──────────────────────────┘</code></pre>
+    <div class="table-wrap"><table>
+      <thead><tr><th>接口</th><th>语义</th><th>返回</th></tr></thead>
+      <tbody>
+        <tr><td><code>ans_play(sdk)</code></td><td>播放：从当前位置继续；停止态从第 0 帧开始推进；到末帧自动转暂停</td><td><code>0</code> / <code>-1</code></td></tr>
+        <tr><td><code>ans_pause(sdk)</code></td><td>暂停：停止推进并保持当前帧</td><td><code>0</code> / <code>-1</code></td></tr>
+        <tr><td><code>ans_stop(sdk)</code></td><td>停止：停止推进并回到第 0 帧位置（不自动发帧）</td><td><code>0</code> / <code>-1</code></td></tr>
+        <tr><td><code>ans_seek_frame(sdk, frame)</code></td><td>定位到 0 基帧号，<strong>立即输出该帧</strong>；播放中从新位置继续</td><td><code>0</code> / <code>-1</code></td></tr>
+        <tr><td><code>ans_seek_us(sdk, mediaUs)</code></td><td>按媒体时间（微秒，不含时间码偏移）定位</td><td><code>0</code> / <code>-1</code></td></tr>
+        <tr><td><code>ans_transport_state(sdk)</code></td><td><code>0</code> 停止 / <code>1</code> 播放 / <code>2</code> 暂停；<code>-1</code> 无效</td><td>int</td></tr>
+        <tr><td><code>ans_transport_position_us(sdk)</code></td><td>当前媒体位置（微秒，不含偏移）</td><td>long long</td></tr>
+      </tbody>
+    </table></div>
+    <h4>两种驱动方式</h4>
+    <ul>
+      <li><strong>内部时钟</strong>（默认）：<code>ans_play</code> 启动内部计时，按文件帧率自动推进并发送；<code>ans_pause</code> 冻结，<code>ans_seek_*</code> 重定位后续播。</li>
+      <li><strong>外部时间码</strong>：<code>ans_start_timecode_listener</code> 运行中时，<code>ans_play</code> 仅解除暂停，位置完全由时间码驱动；<code>ans_pause</code> 抑制发帧。</li>
+    </ul>
+    <h4>与播放器同步</h4>
+    <div class="table-wrap"><table>
+      <thead><tr><th><code>event</code></th><th>对应操作</th><th><code>value</code></th></tr></thead>
+      <tbody>
+        <tr><td><code>ANS_PLAYER_PLAY</code></td><td><code>ans_play</code></td><td>忽略</td></tr>
+        <tr><td><code>ANS_PLAYER_PAUSE</code></td><td><code>ans_pause</code></td><td>忽略</td></tr>
+        <tr><td><code>ANS_PLAYER_STOP</code></td><td><code>ans_stop</code></td><td>忽略</td></tr>
+        <tr><td><code>ANS_PLAYER_SEEK</code></td><td><code>ans_seek_us</code></td><td>播放器媒体时间（微秒）</td></tr>
+      </tbody>
+    </table></div>
+<pre><code>// 播放器回调示例
+void on_player_state_changed(int state) {
+    switch (state) {
+        case PLAYER_PLAYING: ans_player_event(sdk, ANS_PLAYER_PLAY, 0); break;
+        case PLAYER_PAUSED:  ans_player_event(sdk, ANS_PLAYER_PAUSE, 0); break;
+        case PLAYER_STOPPED: ans_player_event(sdk, ANS_PLAYER_STOP, 0); break;
+    }
+}
+void on_player_seeked(long long posUs) {
+    ans_player_event(sdk, ANS_PLAYER_SEEK, posUs);
+}</code></pre>
+    <div class="note">
+      <code>ans_open_recording</code> / <code>ans_playlist_select</code> / <code>ans_playlist_clear</code> 会把传输状态复位为 <code>STOPPED</code>；
+      <code>ANS_PLAYER_SEEK</code> 的 <code>value</code> 不含 <code>ans_set_timecode_offset</code> 设置的偏移。
+    </div>
+  </article>
+
+  <!-- ---------- 6.14 ---------- -->
+  <article class="fn" id="fn-external-input" data-search="外部输入 动态 添加 删除 文件 insert remove input timecode file index name 6.14">
+    <div class="fn-head"><h3>6.14 外部输入与动态文件管理规范</h3><span class="fn-tag">1.2 新增</span></div>
+    <p>面向外部控台 / 媒体播放器 / 协议网关：既不依赖 SDK 内建时钟，也允许运行期增删灯光文件。</p>
+    <h4>接口一览</h4>
+    <div class="table-wrap"><table>
+      <thead><tr><th>接口</th><th>用途</th><th>返回</th></tr></thead>
+      <tbody>
+        <tr><td><code>ans_playlist_insert(sdk, index, path)</code></td><td>在指定位置插入节目（越界追加）</td><td>新索引 / <code>-1</code></td></tr>
+        <tr><td><code>ans_playlist_insert_pair(sdk, index, lighting, material, materialIndex)</code></td><td>插入节目并记录素材关联（1.3）</td><td>新索引 / <code>-1</code></td></tr>
+        <tr><td><code>ans_playlist_add_pair(sdk, lighting, material, materialIndex)</code></td><td>追加节目并记录素材关联（1.3）</td><td>新索引 / <code>-1</code></td></tr>
+        <tr><td><code>ans_playlist_remove(sdk, index)</code></td><td>按索引删除节目</td><td><code>0</code> / <code>-1</code></td></tr>
+        <tr><td><code>ans_playlist_remove_name(sdk, name)</code></td><td>按文件名删除（UTF-8，规则同 <code>find</code>）</td><td>被删索引 / <code>-1</code></td></tr>
+        <tr><td><code>ans_input_timecode(sdk, tsUs, fps)</code></td><td>直接推送媒体时间码（微秒）</td><td><code>0</code> 已刷新 / <code>1</code> 帧未变 / <code>-1</code></td></tr>
+        <tr><td><code>ans_input_timecode_smpte(sdk, "HH:MM:SS:FF", fps)</code></td><td>推送 SMPTE 字符串时间码</td><td>同上</td></tr>
+        <tr><td><code>ans_input_file_index(sdk, index)</code></td><td>按索引选定当前节目</td><td><code>0</code> / <code>-1</code></td></tr>
+        <tr><td><code>ans_input_file_name(sdk, name)</code></td><td>按文件名选定当前节目</td><td><code>0</code> / <code>-1</code></td></tr>
+      </tbody>
+    </table></div>
+    <h4>调用规范</h4>
+    <ol>
+      <li><strong>顺序</strong>：先用 <code>ans_playlist_insert</code> / <code>ans_playlist_add</code> 准备节目 → 用 <code>ans_input_file_index</code> / <code>ans_input_file_name</code> 选定 → 每帧调用 <code>ans_input_timecode</code>（或 SMPTE 版）。</li>
+      <li><strong>时间码基准</strong>：<code>tsUs</code> 为<strong>媒体时间</strong>，不含 <code>ans_set_timecode_offset</code> 设置的偏移；<code>fps &lt;= 0</code> 时使用文件帧率。重复推送同一帧返回 <code>1</code>。</li>
+      <li><strong>索引稳定性</strong>：增删后索引会重排，需要长期持有时应使用<strong>文件名</strong>而非索引。</li>
+      <li><strong>删除语义</strong>：删除当前节目 → 停止播放、<code>ans_playlist_current</code> 变 <code>-1</code>、传输状态回 <code>STOPPED</code>；删除当前项之前的项 → 当前索引前移，播放不中断；在当前位置或之前插入 → 当前索引后移，播放不中断。</li>
+      <li><strong>录制互斥</strong>：录制中调用删除接口返回 <code>-1</code>。</li>
+      <li><strong>线程</strong>：须在创建 SDK 的同一线程调用（非线程安全）。</li>
+      <li><strong>错误处理</strong>：失败返回 <code>-1</code>，原因通过 <code>ans_last_error</code> 获取（UTF-8）。</li>
+    </ol>
+    <h4>示例</h4>
+<pre><code>ArtNetSdk* sdk = ans_create();
+
+// 准备节目（支持中文文件名，UTF-8）
+ans_playlist_insert(sdk, 0, "D:/shows/开场灯光.artrec");
+ans_playlist_insert(sdk, 1, "D:/shows/主节目.artrec");
+
+// 外部播放器选中节目
+if (ans_input_file_name(sdk, "开场灯光") != 0)
+    fprintf(stderr, "选择失败: %s\n", ans_last_error(sdk));
+
+// 播放器时间码回调: 直接推送（posUs = 当前媒体时间，微秒）
+ans_input_timecode(sdk, posUs, 30);
+// 或: ans_input_timecode_smpte(sdk, "00:01:23:12", 30);
+
+// 运行期热替换
+ans_playlist_remove_name(sdk, "开场灯光");
+ans_playlist_insert(sdk, ans_playlist_count(sdk), "D:/shows/替换节目.artrec");</code></pre>
+  </article>
+
+  <!-- ---------- 6.15 ---------- -->
+  <article class="fn" id="fn-material-map" data-search="素材 关联表 灯光文件 material materialIndex 映射 map 关联 单字符串 ans_playlist_add_pair ans_playlist_insert_pair ans_playlist_add_spec ans_playlist_set_material ans_playlist_material ans_material_map_save ans_material_map_load 6.15">
+    <div class="fn-head"><h3>6.15 灯光文件 ↔ 素材文件关联表</h3><span class="fn-tag">1.3 新增</span></div>
+    <p>时间码报文里的 <code>material</code> / <code>materialIndex</code> 指的是<strong>素材</strong>（视频/媒体文件），不是灯光文件。必须有一张「灯光文件 - 素材文件」关联表，才能把素材定位到要播放的 <code>.artrec</code>。能力名：<code>material-map</code>。</p>
+
+    <h4>关联表格式</h4>
+    <p>UTF-8 JSON，同时保存<strong>播放列表顺序</strong>（未关联素材的节目也会保存）：</p>
+<pre><code>{
+  "format": "LAT-MATERIAL-MAP",
+  "version": 1,
+  "entries": [
+    { "lighting": "D:/shows/开场灯光.artrec",
+      "material": "片头_showcase.mp4", "materialIndex": 2 },
+    { "lighting": "D:/shows/主节目.artrec",
+      "material": "主节目.mp4", "materialIndex": 3 },
+    { "lighting": "D:/shows/尾声.artrec" }
+  ]
+}</code></pre>
+    <div class="table-wrap"><table>
+      <thead><tr><th>字段</th><th>类型</th><th>必需</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td><code>lighting</code></td><td>string</td><td>是</td><td>灯光文件路径（UTF-8，可含中文）</td></tr>
+        <tr><td><code>material</code></td><td>string</td><td>否*</td><td>素材名（UTF-8，可含中文）</td></tr>
+        <tr><td><code>materialIndex</code></td><td>int</td><td>否*</td><td>素材库顺序索引</td></tr>
+      </tbody>
+    </table></div>
+    <p><code>*</code> <code>material</code> / <code>materialIndex</code> 至少提供一个（与时间码报文字段一一对应）。</p>
+
+    <h4>单字符串格式</h4>
+    <p>除结构体式接口外，也可用一条字符串直接添加：</p>
+<pre><code>"灯光文件|素材名"              // 无素材索引
+"灯光文件|素材名|素材索引"      // 索引 >= 0
+"灯光文件||素材索引"            // 仅索引</code></pre>
+    <ul>
+      <li>分隔符为 <code>|</code>（Windows 路径非法字符，不会与盘符 <code>C:</code> 冲突）；</li>
+      <li>首尾空白自动去除；字段数必须为 2 或 3；</li>
+      <li>索引必须是非负整数；</li>
+      <li><code>ans_playlist_add_spec(sdk, spec)</code> 追加并记录关联，返回新索引；</li>
+      <li>解析失败返回 <code>-1</code>，原因通过 <code>ans_last_error</code> 获取。</li>
+    </ul>
+
+    <h4>接口</h4>
+    <div class="table-wrap"><table>
+      <thead><tr><th>接口</th><th>语义</th><th>返回</th></tr></thead>
+      <tbody>
+        <tr><td><code>ans_playlist_add_pair(sdk, lighting, material, materialIndex)</code></td><td>追加节目并记录素材关联</td><td>新索引 / <code>-1</code></td></tr>
+        <tr><td><code>ans_playlist_add_spec(sdk, "lighting|material|index")</code></td><td>单字符串格式追加并记录关联</td><td>新索引 / <code>-1</code></td></tr>
+        <tr><td><code>ans_playlist_insert_pair(sdk, index, lighting, material, materialIndex)</code></td><td>在 <code>index</code> 处插入（越界追加）并记录关联</td><td>新索引 / <code>-1</code></td></tr>
+        <tr><td><code>ans_playlist_set_material(sdk, index, material, materialIndex)</code></td><td>修改/重建第 <code>index</code> 项的关联</td><td><code>0</code> / <code>-1</code></td></tr>
+        <tr><td><code>ans_playlist_material(sdk, index, &amp;material, &amp;materialIndex)</code></td><td>读取关联（参数可为 <code>NULL</code>）</td><td><code>0</code> / <code>-1</code></td></tr>
+        <tr><td><code>ans_material_map_save(sdk, path)</code></td><td>保存关联表；成功后该路径成为自动维护目标</td><td><code>0</code> / <code>-1</code></td></tr>
+        <tr><td><code>ans_material_map_load(sdk, path)</code></td><td>载入关联表并重建播放列表；成功后同上</td><td><code>0</code> / <code>-1</code></td></tr>
+      </tbody>
+    </table></div>
+    <ul>
+      <li>普通 <code>ans_playlist_add</code> / <code>ans_playlist_insert</code> 仍然可用，只是不携带素材关联；</li>
+      <li>删除节目（<code>ans_playlist_remove</code> / <code>ans_playlist_remove_name</code>）会<strong>同步删除其关联项</strong>；</li>
+      <li>一旦设置关联表路径（<code>save</code> / <code>load</code> 成功），此后任何播放列表增删改都会<strong>自动保存</strong>；自动保存失败只写入 <code>ans_last_error</code>，不改变原调用返回值；</li>
+      <li><code>ans_material_map_load</code> <strong>不校验灯光文件是否存在</strong>（切换/打开时才报错），便于先部署表再拷文件；</li>
+      <li>匹配优先级：关联表精确项（索引+名称）&gt; 关联表素材名 &gt; 关联表素材索引 &gt; 旧行为（<code>materialIndex</code> 视为播放列表索引）&gt; 素材名匹配灯光文件名（可省略扩展名）。</li>
+    </ul>
+
+    <h4>示例</h4>
+<pre><code>ArtNetSdk* sdk = ans_create();
+
+// 建立关联表: 素材 → 灯光文件
+ans_playlist_add_pair(sdk, "D:/shows/开场灯光.artrec", "片头_showcase.mp4", 2);
+ans_playlist_add_pair(sdk, "D:/shows/主节目.artrec",   "主节目.mp4",        3);
+// 或单字符串格式（等价写法）
+ans_playlist_add_spec(sdk, "D:/shows/尾声.artrec|尾声.mp4|4");
+ans_material_map_save(sdk, "D:/shows/show.latmap.json");   // 之后增删自动保存
+
+// 启动监听后, 报文中的 material/materialIndex 命中关联表即自动切换节目
+ans_start_timecode_listener(sdk, ANS_TC_SOURCE_UDP, 6461, 30);
+
+// 下次启动直接恢复整张表（含播放列表顺序）
+ArtNetSdk* sdk2 = ans_create();
+ans_material_map_load(sdk2, "D:/shows/show.latmap.json");</code></pre>
+  </article>
+
+  <!-- ---------- 6.16 ---------- -->
+  <article class="fn" id="fn-cpp-examples" data-search="C++ 组件 调用示例 SyncClockFactory ISyncClock ExternalTimecodeClock UdpTimeCode 信号 槽 6.16 1.3">
+    <div class="fn-head"><h3>6.16 C++ 组件调用示例</h3><span class="fn-tag">1.3 新增</span></div>
+    <p>适用：直接链接组件库（<code>src/</code>）使用 Qt 信号驱动，不经过 C ABI（C 接口见 6.1–6.15）。所有时钟均为 <code>QObject</code>，需要宿主存在 Qt 事件循环；建议用 parent 托管生命周期。</p>
+    <p>可直接运行的示例（均在 <code>-DBUILD_EXAMPLES=ON</code> 时随主工程构建，链接 <code>artnet_component</code> 静态库）：</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>示例</th><th>内容</th></tr></thead>
+      <tbody>
+        <tr><td><code>examples/component_demo</code></td><td>时间码源：UDP 接收、第三方 8 参数信号、手动推送、素材变化</td></tr>
+        <tr><td><code>examples/playback_demo</code></td><td>录制/回放引擎 + 播放列表 + 素材关联 + 时间码联动（完整骨架）</td></tr>
+      </tbody>
+    </table></div>
+<pre><code>cmake -S . -B build -DBUILD_EXAMPLES=ON
+cmake --build build --target ComponentDemo PlaybackDemo
+build/bin/ComponentDemo.exe 6461 5    # [udpPort] [seconds]
+build/bin/PlaybackDemo.exe 5          # [seconds]</code></pre>
+    <p><code>component_demo</code> 也可独立构建（不依赖主工程）：</p>
+<pre><code>cmake -S examples/component_demo -B build/component_demo -G "MinGW Makefiles"
+cmake --build build/component_demo</code></pre>
+
+    <h4>6.16.1 通过工厂创建时间码源</h4>
+<pre><code>#include "sync/SyncClockFactory.h"
+#include "sync/ISyncClock.h"
+#include "sync/SyncTypes.h"
+
+ISyncClock *createClock(SyncClockType type, QObject *parent) {
+    return SyncClockFactory::instance().create(type, parent);   // 调用方无需 delete
+}
+
+// 支持: InternalTimer / ArtNetTimeCode / MidiMTC / TimecodeFile /
+//       UdpTimeCode / ExternalTimecode
+// 字符串互转: syncClockTypeToString(t) / syncClockTypeFromString("udptc")</code></pre>
+
+    <h4>6.16.2 UDP 时间码接收（JSON / LATCU / SysEx）</h4>
+<pre><code>// player: 宿主播放器; m_links: 宿主素材关联表 (见 6.16.5)
+auto *clk = createClock(SyncClockType::UdpTimeCode, this);
+
+SyncClockConfig cfg;
+cfg.clockType       = SyncClockType::UdpTimeCode;
+cfg.udpTimeCodePort = 6461;   // 0 → 6461
+cfg.frameRate       = 30;
+
+// 每帧驱动: frame 为帧号, tsUs 为归一化媒体时间
+connect(clk, &amp;ISyncClock::frameTick, this,
+        [](qint64 frame, qint64 tsUs) { player->seekToUs(tsUs); });
+
+// 完整上下文 (role / timecode / material / materialIndex / ptsUs / wallMs / seq)
+connect(clk, &amp;ISyncClock::timecodeFrame, this,
+        [](const TimecodeFrame &amp;f) {
+            qInfo() &lt;&lt; f.role &lt;&lt; f.timecode &lt;&lt; f.material &lt;&lt; f.materialIndex;
+        });
+
+// 素材变化 → 宿主查找关联表切换灯光文件
+connect(clk, &amp;ISyncClock::materialChanged, this,
+        [this](const QString &amp;material, int materialIndex) {
+            const int link = resolveMaterial(material, materialIndex);   // 见 6.16.5
+            if (link &gt;= 0) switchShowByFile(m_links.at(link).lightFile);
+        });
+
+connect(clk, &amp;ISyncClock::errorOccurred, this,
+        [](const QString &amp;e) { qWarning() &lt;&lt; "timecode:" &lt;&lt; e; });
+
+if (!clk-&gt;start(cfg)) qWarning() &lt;&lt; "UDP 时间码端口被占用";</code></pre>
+
+    <h4>6.16.3 第三方 8 参数信号直连（进程内）</h4>
+<pre><code>// 第三方组件的信号签名必须与之一致
+class ThirdPartyPlayer : public QObject {
+    Q_OBJECT
+signals:
+    void timecodeFrame(const QString &amp;role, double frameRate, const QString &amp;timecode,
+                       const QString &amp;material, int materialIndex,
+                       qint64 ptsUs, qint64 wallMsEpoch, qint64 sequence);
+};
+
+auto *ext = new ExternalTimecodeClock(this);
+SyncClockConfig ecfg;
+ecfg.clockType = SyncClockType::ExternalTimecode;
+ecfg.frameRate = 30;
+ext-&gt;start(ecfg);
+
+// 同线程直连
+connect(player, &amp;ThirdPartyPlayer::timecodeFrame,
+        ext, &amp;ExternalTimecodeClock::submit);
+
+// 跨线程: 队列连接 (TimecodeFrame 已注册元类型)
+connect(player, &amp;ThirdPartyPlayer::timecodeFrame,
+        ext, &amp;ExternalTimecodeClock::submit, Qt::QueuedConnection);</code></pre>
+
+    <h4>6.16.4 手动推送</h4>
+<pre><code>ext-&gt;pushTimecodeUs(411500000);                              // 媒体时间 (微秒)
+ext-&gt;pushTimecodeFrames(12345, 30);                          // 帧号 + fps
+ext-&gt;pushTimecodeSmpte("00:06:51:15", 30);                   // SMPTE 文本
+ext-&gt;pushMaterial("片头_showcase.mp4", 2);                   // 仅素材 (变化才发信号)
+
+// 8 参数完整提交 (与第三方信号等价)
+ext-&gt;submit("host", 29.970, "00:06:51:15", "片头_showcase.mp4", 2,
+            411729, QDateTime::currentMSecsSinceEpoch(), -1);  // seq&lt;0 → 自动递增</code></pre>
+
+    <h4>6.16.5 素材 → 灯光文件（宿主侧关联）</h4>
+<pre><code>struct MaterialLink { QString material; int materialIndex = -1; QString lightFile; };
+
+// 精确项(索引+名称) &gt; 名称 &gt; 索引
+int resolveMaterial(const QString &amp;material, int index) const {
+    for (int i = 0; i &lt; m_links.size(); ++i) {
+        const MaterialLink &amp;l = m_links.at(i);
+        if (index &gt;= 0 &amp;&amp; l.materialIndex == index
+            &amp;&amp; l.material.compare(material, Qt::CaseInsensitive) == 0)
+            return i;
+    }
+    for (int i = 0; i &lt; m_links.size(); ++i)
+        if (!material.isEmpty()
+            &amp;&amp; m_links.at(i).material.compare(material, Qt::CaseInsensitive) == 0)
+            return i;
+    if (index &gt;= 0)
+        for (int i = 0; i &lt; m_links.size(); ++i)
+            if (m_links.at(i).materialIndex == index) return i;
+    return -1;
+}</code></pre>
+    <p>使用 C SDK（<code>artnet_sdk</code>）时无需自己维护这段逻辑：关联表与自动切换已内建（见 6.15）。</p>
+
+    <h4>6.16.6 生命周期</h4>
+<pre><code>clk-&gt;stop();          // 关闭端口/设备, currentTimestampUs() 变 -1
+delete clk;           // 或交给 parent 析构</code></pre>
+    <ul>
+      <li><code>start()</code> 前请先 <code>stop()</code>（重复 start 会先自动 stop）；</li>
+      <li>时钟的创建、start、stop 与信号处理应处于同一线程；</li>
+      <li>队列连接时 <code>TimecodeFrame</code> 已注册元类型，可跨线程投递。</li>
+    </ul>
+
+    <h4>6.16.7 录制与回放（RecorderEngine + ArtRecReader）</h4>
+<pre><code>#include "recorder/RecorderEngine.h"
+#include "fileformat/ArtRecReader.h"
+
+// ---- 录制 ----
+RecorderEngine recorder;
+RecorderEngine::Config cfg;
+cfg.outputFilePath = "D:/shows/开场灯光.artrec";
+cfg.syncSource     = RecorderEngine::SyncSource::InternalClock;  // 或 ArtNetTimeCode / MidiMTC
+cfg.universes      = { 0 };
+cfg.frameRate      = 30;
+cfg.maxDurationUs  = 10 * 1000 * 1000;   // 10s, 0=不限
+cfg.useExternalInput = true;             // DMX 由宿主注入 (false=内置 Art-Net 接收器)
+
+QObject::connect(&amp;recorder, &amp;RecorderEngine::recordingFinished,
+                 [](qint64 frames, qint64 durationUs) { /* ... */ });
+QObject::connect(&amp;recorder, &amp;RecorderEngine::errorOccurred,
+                 [](const QString &amp;e) { /* ... */ });
+
+if (recorder.start(cfg)) {
+    recorder.injectExternalInputFrame(0, dmx512);   // 30fps 持续注入 512 字节 DMX
+    recorder.stop();   // 一录到底; stop 后 emit recordingFinished
+}
+
+// ---- 回放 ----
+ArtRecReader reader;
+if (reader.open("D:/shows/开场灯光.artrec")) {
+    const int fps      = reader.header().frameRate ? reader.header().frameRate : 30;
+    const qint64 total = qint64(reader.header().totalFrames);
+
+    reader.seekToFrame(frameIndex % total);        // 0 基帧序号
+    QMap&lt;int, QByteArray&gt; universes;
+    qint64 frame = 0, tsUs = 0;
+    if (reader.readNextFrame(frame, tsUs, universes)) {
+        // universes[0] = 512 字节 DMX, 交给 ArtNetSender / OutputManager
+    }
+}</code></pre>
+    <ul>
+      <li><code>RecorderEngine</code> 只支持开始/停止（不支持暂停），停止后统一发 <code>recordingFinished(frames, durationUs)</code>；</li>
+      <li><code>useExternalInput=true</code> 时首个注入帧才会开录（首帧门控）；</li>
+      <li><code>seekToFrame</code> 使用文件内 0 基序号；定长帧文件 O(1) 定位，变长帧首次跳转建索引；</li>
+      <li>回放循环可将 <code>frameTick</code> 的帧号对 <code>totalFrames</code> 取模。</li>
+    </ul>
+
+    <h4>6.16.8 完整应用骨架（PlaybackDemo）</h4>
+    <p><code>examples/playback_demo</code> 展示了从录制到时间码联动回放的完整链路：</p>
+    <ol>
+      <li><code>RecorderEngine</code> 录制两个 <code>.artrec</code> 节目（内部时钟 + 注入 DMX）；</li>
+      <li>内存播放列表 <code>Show { file, material, materialIndex }</code> 建立「灯光文件 ↔ 素材」关联；</li>
+      <li><code>ExternalTimecodeClock</code> 接收第三方 8 参数信号；</li>
+      <li><code>materialChanged</code> → <code>resolveShow()</code>（精确 &gt; 名称 &gt; 索引）→ 重新打开对应节目；</li>
+      <li>每帧 <code>ArtRecReader::seekToFrame()</code> + <code>readNextFrame()</code> 取出 DMX（示例打印通道 1，实际交给 <code>ArtNetSender</code> / <code>OutputManager</code>）。</li>
+    </ol>
+<pre><code>cmake -S . -B build -DBUILD_EXAMPLES=ON
+cmake --build build --target PlaybackDemo
+build/bin/PlaybackDemo.exe 5</code></pre>
+    <p>C SDK（<code>artnet_sdk</code>）已把上述播放列表、关联表与切换逻辑封装为 6.10 / 6.15 的接口；PlaybackDemo 用于需要在宿主内直接掌控回放循环的场景。</p>
+
+    <h4>6.16.9 各时间码源配置对照</h4>
+<pre><code>// 1) 内部定时器 (无外部同步)
+cfg.clockType = SyncClockType::InternalTimer;
+cfg.frameRate = 30;
+
+// 2) Art-Net TimeCode (UDP 6454, OpCode 0x0D)
+cfg.clockType = SyncClockType::ArtNetTimeCode;
+cfg.artNetPort = 6454;
+cfg.artNetBindAddress = "0.0.0.0";
+
+// 3) MIDI Time Code
+cfg.clockType = SyncClockType::MidiMTC;
+cfg.midiInputDeviceName = "";    // 空=自动选第一个输入设备
+cfg.midiInputDeviceIndex = -1;
+cfg.midiInputChannel = 0;
+cfg.midiWaitSignal = true;       // 启动后等待首帧, &gt;2s 无消息视为信号中断
+cfg.midiThruOutput = false;      // true=收到的 MTC 原样转发到输出端口
+
+// 4) 时间码文件 (.tc / .lts / .srt)
+cfg.clockType = SyncClockType::TimecodeFile;
+cfg.mediaFilePath = "D:/shows/show.tc";
+cfg.loopOnEnd = true;
+cfg.timecodeFileHasRateHeader = true;
+
+// 统一启动/停止 + 信号
+auto *clk = SyncClockFactory::instance().create(cfg.clockType, this);
+connect(clk, &amp;ISyncClock::frameTick, this, [](qint64 f, qint64 tsUs) { /* 驱动 */ });
+connect(clk, &amp;ISyncClock::clockFinished, this, []() { /* 文件/信号结束 */ });
+connect(clk, &amp;ISyncClock::clockLooped, this, [](int n) { /* loopOnEnd=true 时 */ });
+clk-&gt;start(cfg);
+// ...
+clk-&gt;stop();</code></pre>
+    <div class="table-wrap"><table>
+      <thead><tr><th>时间码源</th><th>必填配置</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td><code>InternalTimer</code></td><td><code>frameRate</code></td><td>本机定时器, 适合独立录制/预览</td></tr>
+        <tr><td><code>ArtNetTimeCode</code></td><td><code>artNetPort</code></td><td>监听 Art-Net 0x0D 包</td></tr>
+        <tr><td><code>MidiMTC</code></td><td><code>midiInputDeviceName/Index</code>、<code>midiInputChannel</code></td><td>支持 quarter/full frame 与信号驱动</td></tr>
+        <tr><td><code>TimecodeFile</code></td><td><code>mediaFilePath</code></td><td><code>loopOnEnd</code> 控制循环, 可读 FPS 头</td></tr>
+        <tr><td><code>UdpTimeCode</code></td><td><code>udpTimeCodePort</code></td><td>JSON / SysEx / LATCU（见 6.16.2）</td></tr>
+        <tr><td><code>ExternalTimecode</code></td><td>无</td><td>由 <code>submit</code> / 8 参数信号推送（见 6.16.3）</td></tr>
+        <tr><td><code>VideoFile</code> / <code>AudioFile</code></td><td><code>mediaFilePath</code></td><td>需 <code>ARTNET_WITH_FFMPEG</code>（third_party 内置）</td></tr>
+      </tbody>
+    </table></div>
+
+    <h4>6.16.10 黑场（Blank）</h4>
+<pre><code>// 方式 1: 录制/转发场景, 通过 RecorderEngine
+recorder.blackoutOutputs();
+
+// 方式 2: 直接控制输出层 (Art-Net + DMX512 全部已启动目标)
+outputManager.blackout();
+
+// 方式 3: C API
+ans_blackout(sdk);</code></pre>
+    <ul>
+      <li>黑场作用于<strong>整个输出层</strong>，不只是 DMX512：Art-Net 按目标 Universe 发全 0，DMX512 所有端口同时写 0（多端口同 tick 提交）；</li>
+      <li>仅对已启用且已启动的目标生效（<code>OutputManager::isRunning()</code> 为 false 时为空操作）；</li>
+      <li>黑场是"立即发送一帧全 0"，不会锁定输出；后续正常帧会覆盖，需要持续黑场请按帧重复调用或停止输出。</li>
+    </ul>
+  </article>
+
+  <!-- ---------- 6.17 ---------- -->
+  <article class="fn" id="fn-linux" data-search="Linux Ubuntu WSL 构建 运行 LD_LIBRARY_PATH ALSA 串口 权限 dlopen artnet_sdk.so 6.17">
+    <div class="fn-head"><h3>6.17 Linux 环境调用示例</h3><span class="fn-tag">1.3 新增</span></div>
+
+    <h4>6.17.1 依赖安装（Ubuntu / Debian）</h4>
+<pre><code>sudo apt-get update
+sudo apt-get install -y build-essential cmake ninja-build \
+    qtbase5-dev libqt5serialport5-dev libasound2-dev</code></pre>
+    <p>FFmpeg 使用仓库内置 <code>third_party/ffmpeg-linux-*</code>，<strong>不需要</strong>系统安装 FFmpeg。</p>
+
+    <h4>6.17.2 构建</h4>
+<pre><code># 一键脚本: Release 构建 + ctest
+./scripts/build-linux.sh
+
+./scripts/build-linux.sh -t Debug          # Debug
+./scripts/build-linux.sh --no-tests        # 跳过测试
+
+# 或手动
+cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-linux --parallel</code></pre>
+    <p>产物目录：<code>build-linux/bin/</code>（含 <code>artnet_recorder</code>、<code>artnet_sdk.so</code>、<code>dmx512_sdk.so</code>、<code>ComponentDemo</code>、<code>PlaybackDemo</code>，以及复制过来的 FFmpeg <code>.so</code>）。</p>
+
+    <h4>6.17.3 运行（必须设置库路径）</h4>
+<pre><code>cd build-linux
+export LD_LIBRARY_PATH="$PWD/bin:$PWD/../third_party/ffmpeg-linux-latest/lib"
+
+./bin/ComponentDemo 6461 5     # UDP 时间码 + 第三方推送示例
+./bin/PlaybackDemo 5           # 录制/回放 + 素材联动示例</code></pre>
+
+    <h4>6.17.4 C++ 组件调用</h4>
+    <p>Linux 与 Windows 使用同一套 C++ 代码（6.16），构建时链接 <code>artnet_component</code>：</p>
+<pre><code>add_subdirectory(examples/component_demo)   # 或在根工程 -DBUILD_EXAMPLES=ON
+target_link_libraries(YourApp PRIVATE artnet_component)</code></pre>
+    <p>运行时只需保证 Qt 与 FFmpeg 共享库可被找到（见 6.17.3）。</p>
+
+    <h4>6.17.5 C SDK（artnet_sdk.so）</h4>
+<pre><code># 方式 1: 链接 .so (Linux 文件名无 lib 前缀, 用 -l: 精确指定)
+gcc demo.c -o demo -I sdk/include \
+    -L build-linux/bin -Wl,-rpath,'$ORIGIN' -l:artnet_sdk.so
+
+# 方式 2: 运行时 dlopen
+#include &lt;dlfcn.h&gt;
+void *h = dlopen("artnet_sdk.so", RTLD_NOW);</code></pre>
+<pre><code>ArtNetSdk* sdk = ans_create();
+ans_start_timecode_listener(sdk, ANS_TC_SOURCE_EXTERNAL, 0, 30);
+ans_submit_timecode_frame(sdk, "host", 30.0, "00:00:01:00", NULL, -1, -1, 0, 1);</code></pre>
+
+    <h4>6.17.6 设备与权限</h4>
+    <div class="table-wrap"><table>
+      <thead><tr><th>项目</th><th>Linux 配置</th></tr></thead>
+      <tbody>
+        <tr><td>DMX512 串口</td><td><code>sudo usermod -aG dialout $USER</code>（重新登录）；设备如 <code>/dev/ttyUSB0</code></td></tr>
+        <tr><td>MIDI 输入</td><td>依赖 ALSA：<code>libasound2-dev</code>；<code>aconnect -l</code> 查看端口</td></tr>
+        <tr><td>无桌面环境</td><td><code>QT_QPA_PLATFORM=offscreen ./bin/artnet_recorder_ui</code></td></tr>
+        <tr><td>端口占用</td><td>UDP 6454（Art-Net）/ 6461（时间码）需可用，或改配置端口</td></tr>
+      </tbody>
+    </table></div>
+
+    <h4>6.17.7 已验证环境</h4>
+    <ul>
+      <li>Ubuntu 24.04（WSL2）、GCC 13.3、Qt 5.15.13、CMake 3.28；</li>
+      <li><code>ctest</code> <strong>20/20 通过</strong>（排除 <code>TestSyncClockIntegration</code>，该测试在 Windows 执行 50/50 通过）；</li>
+      <li><code>ComponentDemo</code>、<code>PlaybackDemo</code> 均实际运行通过。</li>
+    </ul>
+  </article>
+
   <!-- ================= 7 ================= -->
+  <article class="fn" id="fn-error-callback" data-search="错误回调 消息回调 error message callback ans_set_error_callback ans_set_message_callback ANS_ERR_OUTPUT ANS_ERR_TIMECODE ANS_ERR_DMX_DEGRADED ANS_SEV_WARNING 统一上报 6.18 1.6 1.7">
+    <div class="fn-head"><h3>6.18 统一错误回调</h3><span class="fn-tag">1.6 新增 · 1.7 扩展</span></div>
+    <p>旧错误回调接收<strong>同步接口失败</strong>与<strong>运行期异步错误</strong>，同时写入 <code>ans_last_error</code>。1.7 新增消息回调，额外接收边界回退产生的 WARNING。</p>
+    <pre><code>enum {
+    ANS_ERR_GENERIC = 0, ANS_ERR_OUTPUT = 1, ANS_ERR_TIMECODE = 2,
+    ANS_ERR_DMX_DEGRADED = 3, ANS_ERR_FILE = 4, ANS_ERR_DMX_PORT = 5,
+    ANS_ERR_UNIVERSE = 6, ANS_ERR_UDP_ADDRESS = 7, ANS_ERR_PARAMETER = 8
+};
+typedef void (*AnsErrorCallback)(int code, const char* message, void* user);
+int ans_set_error_callback(ArtNetSdk* sdk, AnsErrorCallback cb, void* user);
+
+enum { ANS_SEV_WARNING = 0, ANS_SEV_ERROR = 1 };
+typedef void (*AnsMessageCallback)(int level, int code, const char* message, void* user);
+int ans_set_message_callback(ArtNetSdk* sdk, AnsMessageCallback cb, void* user);</code></pre>
+    <table>
+      <tr><th>code</th><th>含义</th><th>典型来源</th></tr>
+      <tr><td><code>GENERIC</code></td><td>一般参数 / 状态错误</td><td>未启动输出、未知时间码源</td></tr>
+      <tr><td><code>OUTPUT</code></td><td>输出目标失败</td><td>串口打不开等运行期错误</td></tr>
+      <tr><td><code>TIMECODE</code></td><td>时间码源错误</td><td>UDP 绑定失败、MTC 信号中断</td></tr>
+      <tr><td><code>DMX_DEGRADED</code></td><td>DMX 降级通知</td><td>切换到 Art-Net 备用端口</td></tr>
+      <tr><td><code>FILE</code></td><td>文件错误</td><td>节目不存在、关联表解析失败</td></tr>
+      <tr><td><code>DMX_PORT</code></td><td>串口参数错误</td><td>串口名为空</td></tr>
+      <tr><td><code>UNIVERSE</code></td><td>Universe 非法</td><td>绑定域或过滤项越界</td></tr>
+      <tr><td><code>UDP_ADDRESS</code></td><td>UDP IP / 端口非法</td><td>空目标 IP、端口大于 65535</td></tr>
+      <tr><td><code>PARAMETER</code></td><td>其他参数边界错误</td><td>无合理默认值的非法参数</td></tr>
+    </table>
+    <pre><code>static void onMessage(int level, int code, const char *msg, void *user) {
+    fprintf(stderr, "[SDK %s %d] %s\n",
+            level == ANS_SEV_WARNING ? "warning" : "error", code, msg);
+}
+ans_set_message_callback(sdk, onMessage, NULL);
+ans_add_artnet_target(sdk, "999.999.1.1", 70000);
+// 返回有效目标 ID；产生两条 WARNING，不写 ans_last_error，
+// 也不触发旧 AnsErrorCallback。</code></pre>
+    <ul>
+      <li><code>message</code> 为 UTF-8，<strong>仅在回调执行期间有效</strong>；回调在 SDK 所在线程同步执行，应尽快返回，不要在回调内调用 <code>ans_destroy</code>；</li>
+      <li>两个回调均可传 <code>cb=NULL</code> 取消注册；<code>user</code> 原样透传；</li>
+      <li>WARNING 仅写日志并触发 <code>AnsMessageCallback</code>；ERROR 同时触发新旧回调（已注册时）并写 <code>ans_last_error</code>；</li>
+      <li>能力查询：<code>ans_has_capability("error-callback") == 1</code>、<code>ans_has_capability("message-callback") == 1</code>。</li>
+    </ul>
+  </article>
+
+  <article class="fn" id="fn-boundary" data-search="边界 降级 默认值 非法参数 越界 universe ip 端口 波特率 文件错误 WARNING 消息回调 6.19 1.7">
+    <div class="fn-head"><h3>6.19 边界与降级约定</h3><span class="fn-tag">1.7 更新</span></div>
+    <p><strong>无合理默认值 → 返回 <code>-1</code> 并上报 ERROR</strong>；<strong>有合理默认值 → 回退默认继续执行</strong>；运行期硬件不足按 6.2 降级；DMX 数据长度统一截断/补零。</p>
+    <p>自动纠正非法非空 IPv4、端口 <code>&gt;65535</code>、回放过滤 Universe 越界时，会写日志并触发 <code>AnsMessageCallback(ANS_SEV_WARNING, ...)</code>；<strong>不写 <code>ans_last_error</code>，不触发旧 <code>AnsErrorCallback</code></strong>。<code>port&lt;=0</code> 等既有默认约定保持静默。</p>
+    <h4>6.19.1 默认值一览</h4>
+    <table>
+      <tr><th>参数</th><th>触发条件</th><th>默认值 / 行为</th></tr>
+      <tr><td>Art-Net 目标端口</td><td><code>port&lt;=0</code> 或 <code>&gt;65535</code></td><td><code>6454</code>；仅 <code>&gt;65535</code> 产生 WARNING</td></tr>
+      <tr><td>UDP 时间码监听端口</td><td><code>param&lt;=0</code> 或 <code>&gt;65535</code></td><td><code>6461</code>；仅 <code>&gt;65535</code> 产生 WARNING</td></tr>
+      <tr><td>DMX 备用端口</td><td><code>port&lt;=0</code> 或 <code>&gt;65535</code></td><td>恢复 <code>8000</code>；仅 <code>&gt;65535</code> 产生 WARNING</td></tr>
+      <tr><td>DMX 降级地址</td><td><code>NULL/空</code> 或非法非空 IPv4</td><td><code>255.255.255.255</code>；仅非法非空值产生 WARNING</td></tr>
+      <tr><td>DMX 降级端口</td><td><code>fallbackPort&lt;=0</code> 或 <code>&gt;65535</code></td><td>当前备用端口（默认 <code>8000</code>）；仅 <code>&gt;65535</code> 产生 WARNING</td></tr>
+      <tr><td>DMX512 波特率</td><td><code>baudRate&lt;=0</code></td><td><code>250000</code></td></tr>
+      <tr><td>MIDI 输入设备</td><td><code>param=-1</code></td><td>自动选择第一个可用设备</td></tr>
+      <tr><td>UDP 绑定地址</td><td>组件配置为空</td><td><code>0.0.0.0</code></td></tr>
+      <tr><td>回放帧率</td><td><code>fps=0</code></td><td>文件帧率；无效时 <code>30</code></td></tr>
+      <tr><td>外部提交帧率</td><td><code>frameRate&lt;=0</code></td><td>监听配置帧率</td></tr>
+    </table>
+    <h4>6.19.2 分类边界行为</h4>
+    <table>
+      <tr><th>类别</th><th>硬错误（-1）</th><th>回退 / 容错</th></tr>
+      <tr><td>文件</td><td>路径为空、文件不存在、格式不符、关联表解析失败</td><td>播放列表不跳过坏文件，添加即失败</td></tr>
+      <tr><td>DMX512 串口</td><td>串口名为空</td><td>无串口→Art-Net 备用端口；部分可用→未映射域丢弃，可查询</td></tr>
+      <tr><td>Universe</td><td><code>encodedUniverse &lt; -1</code> 或 <code>&gt;32767</code></td><td><code>ans_send_dmx</code> 按 <code>0x7FFF</code> 掩码；过滤 <code>NULL/count&lt;=0</code> 等于不过滤；过滤项越界则忽略并 WARNING</td></tr>
+      <tr><td>DMX 数据</td><td><code>data=NULL</code></td><td><code>length</code> 钳制 <code>0–512</code>；超长截断、不足补零</td></tr>
+      <tr><td>UDP/IP</td><td>目标 IP 为空；监听绑定失败</td><td>非法非空目标/降级 IPv4 回退广播并 WARNING；端口 <code>&gt;65535</code> 回退默认并 WARNING；<code>&lt;=0</code> 静默取默认</td></tr>
+      <tr><td>时间码</td><td>负时间戳；SMPTE 段数/范围非法</td><td><code>fps=0</code> 用文件帧率；UDP 非法报文丢弃；2 秒无包按信号中断</td></tr>
+    </table>
+    <h4>6.19.3 调用方建议</h4>
+    <ul>
+      <li>IP、Universe、文件路径等关键参数仍应在调用前自行校验，不要把自动回退当作正常配置流程；</li>
+      <li>启动后检查 <code>ans_dmx_output_mode()</code> / <code>ans_dmx_port_status()</code>，确认是否降级或部分串口未开；</li>
+      <li>只需硬错误时注册 <code>ans_set_error_callback</code>；还需感知 WARNING 时同时注册 <code>ans_set_message_callback</code>；</li>
+      <li>播放列表/关联表加载失败先读 <code>ans_last_error</code>，坏项不会被自动跳过。</li>
+    </ul>
+  </article>
+
+  <article class="fn" id="fn-read-frames" data-search="读取帧 read frames 批量 随机读 容量 1.8 1.9">
+    <div class="fn-head"><h3>6.20 直接读取文件帧</h3><span class="fn-tag">1.8 新增 · 1.9 容量语义</span></div>
+    <p>在已打开的录制文件上直接读取帧数据，<strong>不触发任何输出</strong>，<code>ans_frames_sent</code> 不变。</p>
+<pre><code>int ans_read_frames(ArtNetSdk* sdk, long long startFrame, int count,
+                    AnsFrameInfo* infos, int infoCapacity,
+                    unsigned char* data, int dataCapacity,
+                    int* outDataLength);</code></pre>
+    <ul>
+      <li><code>startFrame</code>：起始帧号（0 基）；<code>-1</code> 表示末帧；</li>
+      <li><code>count</code>：请求帧数；文件尾不足或存在损坏帧时返回实际有效帧数；</li>
+      <li><code>infos</code> 可为 <code>NULL</code>；非 <code>NULL</code> 时 <code>infoCapacity</code> 必须覆盖实际读取帧数；</li>
+      <li><code>data == NULL</code> 或 <code>dataCapacity &lt;= 0</code>：两阶段查询，回填可用的 <code>infos</code> 与完整所需 <code>outDataLength</code>；</li>
+      <li><code>infoCapacity</code> 或 <code>dataCapacity</code> 不足：返回 <code>-1</code>，不写部分帧，<code>outDataLength</code> 返回完整所需数据字节数，错误码 <code>ANS_ERR_PARAMETER</code>；</li>
+      <li>所需总字节数超过 <code>INT_MAX</code>：返回 <code>-1</code> 且 <code>outDataLength=0</code>，禁止截断；</li>
+      <li>批量数据按 <code>infos[i].dataLength</code> 逐帧切分；成功时 <code>outDataLength</code> 为实际写入字节数；</li>
+      <li>返回实际有效帧数；<code>0</code> 表示越界/无数据；未打开文件或格式不支持返回 <code>-1</code>（<code>ANS_ERR_FILE</code>）。</li>
+    </ul>
+    <p><code>ans_find_frame_by_timecode</code> 按 SMPTE 定位最近帧（等距取前帧）；<code>ans_read_frames_at_timecode</code> 定位后读取，容量语义与 <code>ans_read_frames</code> 完全一致。</p>
+<pre><code>AnsFrameInfo info;
+int need = 0;
+int n = ans_read_frames(sdk, -1, 1, &amp;info, 1, NULL, 0, &amp;need);   /* 查询末帧所需字节 */
+unsigned char *buf = (unsigned char*)malloc(need);
+n = ans_read_frames(sdk, -1, 1, &amp;info, 1, buf, need, &amp;need);     /* 读取末帧 */
+AnsFrameInfo infos[5];
+int total = 0;
+ans_read_frames(sdk, 10, 5, infos, 5, NULL, 0, &amp;total);           /* 从第 10 帧起读 5 帧 */</code></pre>
+  </article>
+
   <h2 id="tc-math"><span class="idx">7</span>时间码换算规则</h2>
   <h3>7.1 帧率取值</h3>
   <div class="table-wrap"><table>
@@ -918,7 +2170,7 @@ UniverseDataBlockHeader (4B) × blockCount
   <div class="table-wrap"><table>
     <thead><tr><th>现象</th><th>可能原因</th><th>处理</th></tr></thead>
     <tbody>
-      <tr><td><code>LoadLibrary</code> 失败</td><td>缺少依赖 DLL</td><td>检查同目录 Qt/FFmpeg/MinGW 运行库</td></tr>
+      <tr><td><code>LoadLibrary</code> 失败</td><td>缺少依赖 DLL</td><td>检查同目录 Qt/MinGW 运行库</td></tr>
       <tr><td><code>ans_create</code> 返回 NULL</td><td>内存不足</td><td>检查系统资源</td></tr>
       <tr><td><code>ans_add_artnet_target</code> 返回 -1</td><td>IP 为空</td><td>传有效 IPv4 字符串</td></tr>
       <tr><td><code>ans_start_outputs</code> 返回 -1</td><td>串口被占用/不存在，或 Art-Net 套接字创建失败</td><td>关闭占用程序，确认端口名；读取 <code>ans_last_error</code></td></tr>
@@ -931,7 +2183,8 @@ UniverseDataBlockHeader (4B) × blockCount
       <tr><td>监听启动 -1</td><td>无 Qt 事件循环 / 端口占用 / 输出未启动</td><td>检查三项前置条件</td></tr>
       <tr><td>监听收不到</td><td>TC 未发到对应端口</td><td>抓包确认 <code>udp.port == 监听端口</code></td></tr>
       <tr><td>采集到异常包</td><td>网络中存在其它 Art-Net 源</td><td>用抓包过滤发送方 IP</td></tr>
-      <tr><td>打包后别的机器打不开</td><td>缺 Qt/MinGW/FFmpeg 运行库</td><td>用 <code>windeployqt artnet_sdk.dll</code> 补齐</td></tr>
+      <tr><td>时间码到了但节目不切换</td><td>素材未建立关联表</td><td>用 <code>ans_playlist_add_pair</code> / <code>ans_material_map_load</code> 建立关联（6.15）</td></tr>
+      <tr><td>打包后别的机器打不开</td><td>缺 Qt/MinGW 运行库</td><td>用 <code>windeployqt artnet_sdk.dll</code> 补齐</td></tr>
     </tbody>
   </table></div>
   <div class="callout">
@@ -948,18 +2201,20 @@ UniverseDataBlockHeader (4B) × blockCount
   <div class="table-wrap"><table>
     <thead><tr><th>项目</th><th>说明</th></tr></thead>
     <tbody>
-      <tr><td>SDK 版本</td><td>1.0.0</td></tr>
-      <tr><td>导出符号</td><td>32 个 <code>ans_*</code> 函数，C 调用约定</td></tr>
+      <tr><td>SDK 版本</td><td>1.9.0</td></tr>
+      <tr><td>导出符号</td><td>94 个 <code>ans_*</code> 函数，C 调用约定</td></tr>
       <tr><td>头文件</td><td><code>sdk/include/ArtNetSdk.h</code>（<code>extern "C"</code>，C/C++ 通用）</td></tr>
       <tr><td>Qt 依赖</td><td>5.15.2；宿主若自带 Qt，需主版本一致</td></tr>
-      <tr><td>平台</td><td>Windows x64</td></tr>
-      <tr><td>二进制兼容</td><td>1.x 内保持函数签名与语义不变；新增函数只追加</td></tr>
+      <tr><td>平台</td><td>Windows x64 / Linux x86_64</td></tr>
+      <tr><td>文件格式</td><td>磁盘头版本继续为 <code>0x0201</code>，本轮实现修复不改变二进制布局</td></tr>
+      <tr><td>二进制兼容</td><td>1.x 内保持已有函数签名；新增函数只追加。1.9.0 明确修正 <code>ans_read_frames</code> 容量不足行为，不再返回部分帧</td></tr>
     </tbody>
   </table></div>
+  <p>1.9.0 已完成 P0 快速读取/容量安全、全协议独立黑场、P1 数值边界、跨格式版本兼容及录制零填充对齐，并补充回归测试。完整台账与 P2 遗留项见 <code>docs/文件格式抽象方案.md</code> 第 19 节。<strong>2026-11-29 最终验证：Windows CTest 21/21、集成测试 50/50、SDK 自检 50/50、时间码监听 5/5；Linux CTest 20/20（按既有规则排除集成测试）。</strong></p>
   <p>配套验证程序：<code>build\bin\artnet_sdk_test.exe</code>（动态加载 + 自检）、<code>build\bin\artnet_sdk_tc_test.exe</code>（时间码监听）、示例工程 <code>examples\sdk_demo</code>。</p>
 
   <footer>
-    <p>ArtNetSdk.dll API 使用文档 · 版本 1.0.0 · 2026-11-14</p>
+    <p>ArtNetSdk.dll API 使用文档 · 版本 1.9.0 · 2026-11-29</p>
     <p>相关文件：<code>sdk/include/ArtNetSdk.h</code> · <code>sdk/API使用文档.md</code> · <code>examples/sdk_demo/main.c</code></p>
   </footer>
 </main>

@@ -1,5 +1,6 @@
 // ArtNetRecorderMainWindow.cpp — SCADA 全功能面板实现
 #include "ArtNetRecorderMainWindow.h"
+#include "DmxMultiSink.h"
 #include "MediaPlayerPanel.h"
 #include "AudioWaveformView.h"
 #include <QDateTime>
@@ -17,6 +18,8 @@
 #include <QStyle>
 #include <QSerialPort>
 #include <QSerialPortInfo>
+#include <QStandardItemModel>
+#include <QCompleter>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -31,13 +34,48 @@
 #include <cstring>
 #include <algorithm>
 
-#ifdef Q_OS_WIN
+#if defined(Q_OS_WIN)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
 #  ifndef NOMINMAX
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
 #  include <mmsystem.h>
 #endif
+
+// ============================================================
+// 枚举本机 WinMM MIDI 设备填入下拉框 (name 同时作显示文本与 userData)
+// isInput=true → midiInGetNumDevs/midiInGetDevCaps; false → midiOut*
+// ============================================================
+static void fillMidiDeviceList(QComboBox *combo, bool isInput) {
+    if (!combo) return;
+    combo->clear();
+#if defined(Q_OS_WIN)
+    if (isInput) {
+        const UINT count = midiInGetNumDevs();
+        for (UINT i = 0; i < count; ++i) {
+            MIDIINCAPS caps;
+            std::memset(&caps, 0, sizeof(caps));
+            if (midiInGetDevCaps(i, &caps, sizeof(caps)) != MMSYSERR_NOERROR) continue;
+            const QString name = QString::fromWCharArray(caps.szPname).trimmed();
+            if (!name.isEmpty()) combo->addItem(name, name);
+        }
+    } else {
+        const UINT count = midiOutGetNumDevs();
+        for (UINT i = 0; i < count; ++i) {
+            MIDIOUTCAPS caps;
+            std::memset(&caps, 0, sizeof(caps));
+            if (midiOutGetDevCaps(i, &caps, sizeof(caps)) != MMSYSERR_NOERROR) continue;
+            const QString name = QString::fromWCharArray(caps.szPname).trimmed();
+            if (!name.isEmpty()) combo->addItem(name, name);
+        }
+    }
+#else
+    Q_UNUSED(isInput);
+#endif
+}
 
 #if defined(ARTNET_WITH_FFMPEG)
 extern "C" {
@@ -48,40 +86,103 @@ extern "C" {
 #endif
 
 // ============================================================
-// 枚举本机 MIDI 输入设备 (WinMM midiIn*)
+// 探测媒体文件信息 (视频/音频时间码源专用, UI 不提供手动帧率):
+// fps      = 视频流 avg_frame_rate (无效时退 r_frame_rate);
+// hasAudio = 容器内是否含音频流 (音频时间码源启动前校验"有没有声音");
+// ARTNET_WITH_FFMPEG 未定义或打开/探测失败返回 {0, false}。
 // ============================================================
-static QStringList enumerateMidiInputDevices() {
-    QStringList devices;
-#ifdef Q_OS_WIN
-    const UINT count = midiInGetNumDevs();
-    for (UINT i = 0; i < count; ++i) {
-        MIDIINCAPS caps;
-        std::memset(&caps, 0, sizeof(caps));
-        if (midiInGetDevCaps(i, &caps, sizeof(caps)) != MMSYSERR_NOERROR)
-            continue;
-        const QString name = QString::fromWCharArray(caps.szPname).trimmed();
-        devices << (name.isEmpty() ? QStringLiteral("MIDI In %1").arg(i) : name);
+struct MediaProbeResult {
+    int  fps      = 0;
+    bool hasAudio = false;
+};
+
+static MediaProbeResult probeMediaFile(const QString &path) {
+    MediaProbeResult res;
+#if defined(ARTNET_WITH_FFMPEG)
+    if (path.isEmpty()) return res;
+    AVFormatContext *fmt = nullptr;
+    const QByteArray utf8 = path.toUtf8();
+    if (avformat_open_input(&fmt, utf8.constData(), nullptr, nullptr) != 0 || !fmt)
+        return res;
+    if (avformat_find_stream_info(fmt, nullptr) >= 0) {
+        for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+            const AVStream *st = fmt->streams[i];
+            if (!st || !st->codecpar) continue;
+            if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+                res.hasAudio = true;
+            } else if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && res.fps <= 0) {
+                AVRational r = st->avg_frame_rate;
+                if (r.num <= 0 || r.den <= 0) r = st->r_frame_rate;
+                if (r.num > 0 && r.den > 0) {
+                    const double v = av_q2d(r);
+                    if (v >= 1.0 && v <= 1000.0) res.fps = int(v + 0.5);
+                }
+            }
+        }
     }
+    avformat_close_input(&fmt);
+#else
+    Q_UNUSED(path);
 #endif
-    return devices;
+    return res;
 }
 
-// 枚举本机 MIDI 输出设备 (WinMM midiOut*)
-static QStringList enumerateMidiOutputDevices() {
-    QStringList devices;
-#ifdef Q_OS_WIN
-    const UINT count = midiOutGetNumDevs();
-    for (UINT i = 0; i < count; ++i) {
-        MIDIOUTCAPS caps;
-        std::memset(&caps, 0, sizeof(caps));
-        if (midiOutGetDevCaps(i, &caps, sizeof(caps)) != MMSYSERR_NOERROR)
-            continue;
-        const QString name = QString::fromWCharArray(caps.szPname).trimmed();
-        devices << (name.isEmpty() ? QStringLiteral("MIDI Out %1").arg(i) : name);
+// ============================================================
+// 播放器主时钟 (ISyncClock) — 音视频时间码源联动录制:
+// 播放器播放时间码源"媒体文件"并给出位置, 时间码由播放器位置同步,
+// 引擎按此节拍录制, 保证录制时间线与所看/所听严格一致。
+// 启停只认"时间码源配置"卡按钮; 播放器自身按键不再触发录制。
+// ============================================================
+class PlayerSyncClock : public ISyncClock {
+public:
+    PlayerSyncClock(MediaPlayerPanel *player, int fps, QObject *parent = nullptr)
+        : ISyncClock(parent), m_player(player), m_fps(fps > 0 ? fps : 30) {
+        m_timer.setTimerType(Qt::PreciseTimer);
+        connect(&m_timer, &QTimer::timeout, this, [this]{
+            if (!m_player) return;
+            const qint64 pos = m_player->positionMs();
+            if (pos < m_lastPosMs - 500) {          // 播完循环回到开头
+                m_accumMs  += m_lastPosMs - m_baseMs;
+                m_baseMs    = pos;
+                m_lastFrame = -1;
+            }
+            m_lastPosMs = pos;
+            const qint64 tsUs = (m_accumMs + pos - m_baseMs) * 1000;
+            const qint64 fi   = tsUs * m_fps / 1000000;
+            if (fi == m_lastFrame) return;          // 播放器暂停/未到下一帧
+            m_lastFrame = fi;
+            m_lastTsUs  = tsUs;
+            emit frameTick(fi, tsUs);
+        });
     }
-#endif
-    return devices;
-}
+    QString clockName() const override { return tr("播放器主时钟 (AV)"); }
+    SyncClockType clockType() const override { return m_type; }
+    bool start(const SyncClockConfig &cfg) override {
+        if (cfg.frameRate > 0) m_fps = cfg.frameRate;
+        m_type   = cfg.clockType;
+        m_baseMs = m_player ? m_player->positionMs() : 0;
+        m_lastPosMs = m_baseMs;
+        m_accumMs = 0; m_lastTsUs = -1; m_lastFrame = -1;
+        m_timer.start(qMax(4, 1000 / qMax(1, m_fps * 2)));   // 2 倍频采样帧边界
+        m_running = true;
+        return true;
+    }
+    void stop() override { m_timer.stop(); m_running = false; }
+    bool isRunning() const override { return m_running; }
+    qint64 currentTimestampUs() const override { return m_running ? m_lastTsUs : -1; }
+    int frameRate() const override { return m_fps; }
+private:
+    MediaPlayerPanel *m_player;
+    QTimer m_timer;
+    int m_fps;
+    bool m_running = false;
+    SyncClockType m_type = SyncClockType::VideoFile;
+    qint64 m_baseMs = 0;      // 启动时播放器位置
+    qint64 m_accumMs = 0;     // 循环累计
+    qint64 m_lastPosMs = 0;
+    qint64 m_lastTsUs = -1;
+    qint64 m_lastFrame = -1;
+};
 
 // ============================================================
 // sACN (ANSI E1.31) 收发实现 — 生产层尚未提供 SacnSource/SacnSink,
@@ -272,6 +373,13 @@ public:
         emit frameSent(universe, 1);
         return true;
     }
+    void blackout() override {
+        LightFrame frame;
+        frame.sourceProtocol = ProtocolType::Sacn;
+        frame.universe = universe;
+        frame.dmxData = QByteArray(ArtNet::DMX_CHANNEL_COUNT, '\0');
+        sendFrame(frame);
+    }
     quint64 framesSent() const override { return m_sent; }
 
     quint16 universe = 1;
@@ -285,81 +393,6 @@ private:
     quint16 m_port = 5568;
     QHostAddress m_target;
     QByteArray m_cid;
-};
-
-// ArtRDM 输出 Sink (Art-Net OpCode 0x6000 ArtRDM)
-class ArtRdmSinkImpl : public IProtocolSink {
-public:
-    ~ArtRdmSinkImpl() override { stop(); }
-    ProtocolType protocolType() const override { return ProtocolType::ArtNet; }
-    QString protocolName() const override { return "RDM (ArtRDM)"; }
-
-    bool start(const ConnectionParams &p) override {
-        if (m_running) stop();
-        m_socket = new QUdpSocket(this);
-        if (!m_socket->bind(QHostAddress(QHostAddress::AnyIPv4), 0)) {
-            emit errorOccurred(tr("RDM 发送 socket 绑定失败"));
-            delete m_socket; m_socket = nullptr; return false;
-        }
-        m_target = QHostAddress(p.remoteAddress.isEmpty() ? "127.0.0.1" : p.remoteAddress);
-        m_port = p.remotePort ? p.remotePort : ArtNet::DEFAULT_PORT;
-        m_running = true;
-        emit started(tr("ArtRDM → %1:%2").arg(m_target.toString()).arg(m_port));
-        return true;
-    }
-    void stop() override {
-        if (m_socket) { m_socket->close(); m_socket->deleteLater(); m_socket = nullptr; }
-        m_running = false;
-        emit stopped();
-    }
-    bool isRunning() const override { return m_running; }
-
-    bool sendFrame(const LightFrame &f) override {
-        if (!m_running || !m_socket) return false;
-        QByteArray pkt;
-        pkt.append("Art-Net", 8);            // ID
-        pkt.append(char(0x00)); pkt.append(char(0x60));  // OpCode 0x6000 (LE)
-        pkt.append(char(0x00)); pkt.append(char(0x0E));  // ProtVer 14
-        pkt.append(char(0x01));              // RDM version
-        // RDM 负载: 若帧带 rdmPayload 用之, 否则发一个 DISC_UNIQUE_BRANCH 发现包骨架
-        if (f.hasRdm && !f.rdmPayload.isEmpty()) {
-            pkt.append(f.rdmPayload);
-        } else {
-            QByteArray disc(26, 0);
-            disc[0] = char(0xCC);            // Start code
-            disc[1] = char(0x01);            // Sub start code (RDM)
-            disc[2] = char(0x11);            // Message length (lo)
-            disc[3] = char(0x00);            // Message length (hi)
-            disc[4] = char(0x00);            // Dest UID (broadcast)
-            disc[5] = char(0x00); disc[6] = char(0x00); disc[7] = char(0x00);
-            disc[8] = char(0x00); disc[9] = char(0x00); disc[10] = char(0x00);
-            disc[11] = char(0x00);           // Src UID placeholder
-            disc[12] = char(0x00); disc[13] = char(0x00); disc[14] = char(0x00);
-            disc[15] = char(0x00); disc[16] = char(0x00); disc[17] = char(0x00);
-            disc[18] = char(0x00);           // Transaction
-            disc[19] = char(0x00);           // Port ID
-            disc[20] = char(0x00);           // Message count
-            disc[21] = char(0x00);           // Sub device
-            disc[22] = char(0x10);           // Command class: DISCOVERY
-            disc[23] = char(0x00);           // PID: DISC_UNIQUE_BRANCH
-            disc[24] = char(0x06);           // PDL lo
-            disc[25] = char(0x00);           // PDL hi
-            pkt.append(disc);
-        }
-        qint64 sent = m_socket->writeDatagram(pkt, m_target, m_port);
-        if (sent < 0) { emit sendError(m_socket->errorString()); return false; }
-        m_sent++;
-        emit frameSent(0, 1);
-        return true;
-    }
-    quint64 framesSent() const override { return m_sent; }
-
-private:
-    QUdpSocket *m_socket = nullptr;
-    bool m_running = false;
-    quint64 m_sent = 0;
-    QHostAddress m_target;
-    quint16 m_port = ArtNet::DEFAULT_PORT;
 };
 
 // ============================================================
@@ -540,8 +573,11 @@ void ArtNetRecorderMainWindow::feedLiveUniverse(bool isInput, quint16 universe,
     if (d.lastTsUs > d.firstTsUs)
         d.fps = double(d.frames - 1) * 1000000.0 / double(d.lastTsUs - d.firstTsUs);
 
-    if (isInput) m_liveInActiveUs = tsUs;
-    else         m_liveOutActiveUs = tsUs;
+    // 活跃标记用"数据到达时刻"(墙钟), 不用帧时间码: 重演帧时码从 0 起 (文件原始时码),
+    // 若用 tsUs 则与当前时刻差恒超阈值, 导航"● 有数据"不亮 (录制时两者近似才恰好正常)
+    const qint64 arriveUs = QDateTime::currentMSecsSinceEpoch() * 1000;
+    if (isInput) m_liveInActiveUs = arriveUs;
+    else         m_liveOutActiveUs = arriveUs;
 
     updateLiveUniverseCombo(isInput, universe);
 
@@ -735,18 +771,7 @@ ArtNetRecorderMainWindow::ArtNetRecorderMainWindow(QWidget *parent)
 }
 
 ArtNetRecorderMainWindow::~ArtNetRecorderMainWindow() {
-    if (m_mtcTimer) { m_mtcTimer->stop(); }
-#ifdef Q_OS_WIN
-    if (m_midiOutHandle) {
-        auto h = reinterpret_cast<HMIDIOUT>(m_midiOutHandle);
-        midiOutReset(h);
-        midiOutClose(h);
-        m_midiOutHandle = nullptr;
-    }
-#endif
-    if (m_rdmReceiver) { m_rdmReceiver->stop(); delete m_rdmReceiver; m_rdmReceiver = nullptr; }
     if (m_clock)    { m_clock->stop();    delete m_clock;    m_clock = nullptr; }
-    if (m_receiver) { delete m_receiver;  m_receiver = nullptr; }
     if (m_engine)   { m_engine->stop();   delete m_engine;   m_engine = nullptr; }
 }
 
@@ -754,7 +779,7 @@ ArtNetRecorderMainWindow::~ArtNetRecorderMainWindow() {
 // 重写 TestWindowBase::setupContent — 搭建左侧导航 + 右侧 Stacked
 // ============================================================
 void ArtNetRecorderMainWindow::setupContent() {
-    resize(1280, 800);
+    resize(1500, 900);   // 仪表盘三列布局 (含时码配置/显示/播放器) 需要更大默认尺寸
 
     // 复用 TestWindowBase 已安装在 m_contentArea 上的 QVBoxLayout (0 边距)
     // 注意: 不能对同一 QWidget 重复 new QLayout / delete 已安装的 layout,
@@ -818,10 +843,9 @@ void ArtNetRecorderMainWindow::setupContent() {
         sa->setWidget(page);
         return sa;
     };
-    m_stack->addWidget(wrapScroll(buildPageDashboard()));
-    m_stack->addWidget(wrapScroll(buildPageSyncClock()));
-    m_stack->addWidget(wrapScroll(buildPageInputData()));   // 协议输入 (ArtNet/DMX/NPU/RDM/ArtRecFile)
-    m_stack->addWidget(wrapScroll(buildPageOutputData()));  // 协议输出 (ArtNet/DMX/NPU/RDM)
+    m_stack->addWidget(wrapScroll(buildPageDashboard()));   // 仪表盘 (含时间码源全部卡片, 原独立页已合并)
+    m_stack->addWidget(wrapScroll(buildPageInputData()));   // 协议输入 (ArtNet/DMX/NPU/ArtRecFile)
+    m_stack->addWidget(wrapScroll(buildPageOutputData()));  // 协议输出 (ArtNet/DMX/NPU)
     m_stack->addWidget(buildPageLiveInput());               // 实时输入数据 (独立页)
     m_stack->addWidget(buildPageLiveOutput());              // 实时输出数据 (独立页)
     m_stack->addWidget(wrapScroll(buildPageNetTest(ProtocolType::ArtNet)));  // Art-Net 收发测试
@@ -832,26 +856,27 @@ void ArtNetRecorderMainWindow::setupContent() {
     m_stack->addWidget(wrapScroll(buildPageArtToDmx()));    // Art-Net → DMX512 转换测试
     m_stack->addWidget(wrapScroll(buildPageDmxToArt()));    // DMX512 → Art-Net 转换测试
     m_stack->addWidget(wrapScroll(buildPageNpuToDmx()));    // NPU → DMX512 转换测试
+    m_stack->addWidget(wrapScroll(buildPageSacnToDmx()));   // sACN (E1.31) → DMX512 转换测试
     m_stack->addWidget(wrapScroll(buildPageOutput()));      // 转发输出 (老页面, 保留)
     m_stack->addWidget(wrapScroll(buildPageFileMgr()));
     m_stack->addWidget(wrapScroll(buildPageSystem()));
 
-    // === 导航项 ===
+    // === 导航项 === (第二值 = 页面栈索引; 原"时间码源"页已并入仪表盘, 其后各项前移 1)
     QList<QPair<QString, int>> navItems = {
         {tr("📊  录制仪表盘"),  0},
-        {tr("⏱   时间码源"),    1},
-        {tr("📥  输入数据"),    2},
-        {tr("📤  输出数据"),    3},
-        {tr("📶  实时输入"),    4},
-        {tr("📶  实时输出"),    5},
-        {tr("🌐  Art-Net 测试"),6},
-        {tr("🌐  NPU 测试"),    7},
-        {tr("🌐  sACN 测试"),   8},
-        {tr("🔵  RDM 测试"),    9},
-        {tr("🔌  DMX512 测试"), 10},
-        {tr("🔄  Art-Net 转 DMX"), 11},
-        {tr("🔄  DMX 转 Art-Net"), 12},
-        {tr("🔄  NPU 转 DMX"),  13},
+        {tr("📥  输入数据"),    1},
+        {tr("📤  输出数据"),    2},
+        {tr("📶  实时输入"),    3},
+        {tr("📶  实时输出"),    4},
+        {tr("🌐  Art-Net 测试"),5},
+        {tr("🌐  NPU 测试"),    6},
+        {tr("🌐  sACN 测试"),   7},
+        {tr("🔵  RDM 测试"),    8},
+        {tr("🔌  DMX512 测试"), 9},
+        {tr("🔄  Art-Net 转 DMX"), 10},
+        {tr("🔄  DMX 转 Art-Net"), 11},
+        {tr("🔄  NPU 转 DMX"),  12},
+        {tr("🔄  sACN 转 DMX"), 13},
         {tr("📡  转发输出"),    14},
         {tr("💾  文件管理"),    15},
         {tr("⚙   系统状态"),    16},
@@ -901,17 +926,60 @@ void ArtNetRecorderMainWindow::saveUiConfig() {
     win.insert("height", height());
     o.insert("window", win);
 
-    if (m_cmbClockType)      o.insert("clockTypeIndex", m_cmbClockType->currentIndex());
+    if (m_cmbClockType) {
+        o.insert("clockTypeIndex", m_cmbClockType->currentIndex());
+        o.insert("clockTypeData",  m_cmbClockType->currentData().toInt());  // 类型稳定键 (选项增删不影响)
+    }
     if (m_spinFps)           o.insert("expectFps", m_spinFps->value());
-    if (m_spinArtNetPort)    o.insert("artnetPort", m_spinArtNetPort->value());
-    if (m_editBindAddr)      o.insert("bindAddr", m_editBindAddr->text());
-    if (m_editMediaFile)     o.insert("mediaFile", m_editMediaFile->text());
-    if (m_chkLoopOnEnd)      o.insert("loopOnEnd", m_chkLoopOnEnd->isChecked());
-    if (m_spinFileFps)       o.insert("mediaFps", m_spinFileFps->value());
-    if (m_chkFileRateHeader) o.insert("fileRateHeader", m_chkFileRateHeader->isChecked());
-    if (m_cmbMidiDevice)     o.insert("midiIn", m_cmbMidiDevice->currentText());
+    // 旧配置键 artnetPort / bindAddr 已废弃: 仪表盘"录制引擎"卡接收端口/绑定地址行已删除,
+    // Art-Net 接收参数由"输入数据"页 Art-Net tab 承担 (UI 录制统一走外部输入路径)
+    // MIDI 时间码源配置 (输入端口名 / 同步输出端口名 / 勾选)
+    if (m_cmbMidiIn)         o.insert("midiIn", m_cmbMidiIn->currentText());
     if (m_cmbMidiOut)        o.insert("midiOut", m_cmbMidiOut->currentText());
-    if (m_spinMidiChannel)   o.insert("midiChannel", m_spinMidiChannel->value());
+    if (m_chkMidiThru)       o.insert("midiThru", m_chkMidiThru->isChecked());
+    // 音视频时间码源: 媒体文件路径 (与播放器文件互不相干)
+    if (m_editMediaFile)     o.insert("mediaFile", m_editMediaFile->text());
+    if (m_editReplayFile)    o.insert("replayFile", m_editReplayFile->text());
+    // 重演输出/域: 一并持久化 (启动恢复后直接可重演)
+    if (m_cmbReplayOut)      o.insert("replayOut", m_cmbReplayOut->currentData().toInt());
+    if (m_editReplayUniverse) o.insert("replayUniverse", m_editReplayUniverse->text());
+    if (m_chkReplayLiveOut)  o.insert("replayLiveOut", m_chkReplayLiveOut->isChecked());
+    if (m_chkReplayLiveIn)   o.insert("replayLiveIn", m_chkReplayLiveIn->isChecked());
+    // 旧配置键 loopOnEnd / midiChannel / fwdEnable / fwdIp / fwdPort 已废弃:
+    // 原"转发输出"卡改为仪表盘"输出源"单选卡, 转发目标配置由"输出数据"页各源自身承担
+    if (m_grpInputSel)  o.insert("inputSourceSel",  m_grpInputSel->checkedId());
+    if (m_grpOutputSel) o.insert("outputSourceSel", m_grpOutputSel->checkedId());
+    // Art-Net 输出 tab: 多目标转发列表 (录制时映射引擎 cfg.outputTargets)
+    {
+        QJsonArray artTgts;
+        if (auto *at = m_outputTabsData.value(ProtocolType::ArtNet, nullptr)) {
+            for (const auto &tp : at->targets) {
+                QJsonObject r;
+                r.insert("ip", tp.first);
+                r.insert("port", tp.second);
+                artTgts.append(r);
+            }
+        }
+        o.insert("artnetOutTargets", artTgts);
+    }
+
+    // ---- DMX512 输出 tab: 多串口行 (域段分割, 每口 1 Universe) ----
+    {
+        QJsonArray dmxRows;
+        int dmxCount = 1;
+        if (auto *dt = m_outputTabsData.value(ProtocolType::Dmx512, nullptr)) {
+            if (dt->spinDmxCount) dmxCount = dt->spinDmxCount->value();
+            for (int i = 0; i < dt->dmxPortCombos.size(); ++i) {
+                QJsonObject r;
+                r.insert("enabled",  dt->dmxEnables.value(i) ? dt->dmxEnables.value(i)->isChecked() : false);
+                r.insert("port",     dt->dmxPortCombos.at(i) ? dt->dmxPortCombos.at(i)->currentText().trimmed() : QString());
+                r.insert("universe", dt->dmxUniverseSpins.value(i) ? dt->dmxUniverseSpins.value(i)->value() : i);
+                dmxRows.append(r);
+            }
+        }
+        o.insert("dmxOutputCount", dmxCount);
+        o.insert("dmxOutputRows", dmxRows);
+    }
 
     // ---- Art-Net → DMX 桥接页 ----
     {
@@ -933,6 +1001,57 @@ void ArtNetRecorderMainWindow::saveUiConfig() {
         }
         b.insert("rows", rows);
         o.insert("bridge", b);
+    }
+
+    // ---- NPU → DMX512 转换页 (MA-Net2 模拟参数 + 串口输出行, 重启免再输) ----
+    {
+        QJsonObject n;
+        n.insert("proto",       m_cmbNp2dProto   ? m_cmbNp2dProto->currentIndex()    : 0);
+        n.insert("listenIp",    m_np2dListenIp   ? m_np2dListenIp->text().trimmed()  : QStringLiteral("0.0.0.0"));
+        n.insert("consoleIp",   m_np2dConsoleIp  ? m_np2dConsoleIp->text().trimmed() : QString());
+        n.insert("devName",     m_np2dDevName    ? m_np2dDevName->text().trimmed()   : QStringLiteral("Virtual NPU"));
+        n.insert("pairPw",      m_np2dPairPw     ? m_np2dPairPw->text()              : QString());
+        n.insert("mac",         m_np2dMac        ? m_np2dMac->text().trimmed()       : QString());
+        n.insert("listenPort",  m_np2dListenPort ? m_np2dListenPort->value()         : 9999);
+        n.insert("breakMode",   m_np2dBreakMode  ? m_np2dBreakMode->currentIndex()   : 0);
+        n.insert("feedOut",     m_np2dFeedOut    ? m_np2dFeedOut->isChecked()        : true);
+        n.insert("feedIn",      m_np2dFeedIn     ? m_np2dFeedIn->isChecked()         : true);
+        n.insert("logRx",       m_np2dLogRx      ? m_np2dLogRx->isChecked()          : false);
+        QJsonArray rows;
+        for (int i = 0; i < kNp2dOuts; ++i) {
+            const Np2dOutput &row = m_np2dOuts[i];
+            QJsonObject r;
+            r.insert("enabled", row.chkEnabled ? row.chkEnabled->isChecked() : false);
+            r.insert("port",    row.cmbPort    ? row.cmbPort->currentData().toString() : QString());
+            r.insert("start",   row.spinStart  ? row.spinStart->value()      : 0);
+            r.insert("span",    row.spinSpan   ? row.spinSpan->value()       : 1);
+            rows.append(r);
+        }
+        n.insert("rows", rows);
+        o.insert("np2d", n);
+    }
+
+    // ---- sACN → DMX512 转换页 ----
+    {
+        QJsonObject s;
+        s.insert("listenIp",   m_sbrListenIp   ? m_sbrListenIp->text().trimmed() : QStringLiteral("0.0.0.0"));
+        s.insert("listenPort", m_sbrListenPort ? m_sbrListenPort->value()        : 5568);
+        s.insert("breakMode",  m_sbrBreakMode  ? m_sbrBreakMode->currentIndex()  : 0);
+        s.insert("feedOut",    m_sbrFeedOut    ? m_sbrFeedOut->isChecked()       : true);
+        s.insert("feedIn",     m_sbrFeedIn     ? m_sbrFeedIn->isChecked()        : true);
+        s.insert("logAllRx",   m_sbrLogAllRx   ? m_sbrLogAllRx->isChecked()      : false);
+        // 开始转换/发送测试包是动作开关, 不记入配置
+        QJsonArray rows;
+        for (const auto &row : m_sbrOuts) {
+            QJsonObject r;
+            r.insert("enabled", row.chkEnabled ? row.chkEnabled->isChecked() : false);
+            r.insert("port",    row.cmbPort    ? row.cmbPort->currentText()  : QString());
+            r.insert("start",   row.spinStart  ? row.spinStart->value()      : 0);
+            r.insert("span",    row.spinSpan   ? row.spinSpan->value()       : 1);
+            rows.append(r);
+        }
+        s.insert("rows", rows);
+        o.insert("sacnToDmx", s);
     }
 
     // ---- 网络测试页 (目标 IP/端口等全部输入项, 重启免再输) ----
@@ -997,13 +1116,67 @@ void ArtNetRecorderMainWindow::loadUiConfig() {
                qMax(680, win.value("height").toInt()));
 
     if (m_spinFps)           m_spinFps->setValue(o.value("expectFps").toInt(m_spinFps->value()));
-    if (m_spinArtNetPort)    m_spinArtNetPort->setValue(o.value("artnetPort").toInt(m_spinArtNetPort->value()));
-    if (m_editBindAddr)      m_editBindAddr->setText(o.value("bindAddr").toString());
-    if (m_editMediaFile)     m_editMediaFile->setText(o.value("mediaFile").toString());
-    if (m_chkLoopOnEnd)      m_chkLoopOnEnd->setChecked(o.value("loopOnEnd").toBool());
-    if (m_spinFileFps)       m_spinFileFps->setValue(o.value("mediaFps").toInt(m_spinFileFps->value()));
-    if (m_chkFileRateHeader) m_chkFileRateHeader->setChecked(o.value("fileRateHeader").toBool());
-    if (m_spinMidiChannel)   m_spinMidiChannel->setValue(o.value("midiChannel").toInt(m_spinMidiChannel->value()));
+    // 旧配置键 artnetPort / bindAddr 不再读取 (仪表盘接收配置行已删除)
+    // 输入源单选恢复 (id = ProtocolType 整数值; -1/无选中 = 未选择) + 同步禁用其他 tab 控件
+    if (m_grpInputSel && o.contains("inputSourceSel")) {
+        if (auto *b = m_grpInputSel->button(o.value("inputSourceSel").toInt())) b->setChecked(true);
+        applyInputSourceSelection();
+        refreshInputSourceStatus();
+    }
+    // 输出源单选恢复 (id = ProtocolType 整数值; -1 = "无输出 (仅录制)"):
+    // 手动互斥 — 仅恢复目标按钮选中, 其余 (含无输出) 取消
+    if (m_grpOutputSel && o.contains("outputSourceSel")) {
+        if (auto *b = m_grpOutputSel->button(o.value("outputSourceSel").toInt())) {
+            const auto btns = m_grpOutputSel->buttons();
+            for (auto *btn : btns) btn->setChecked(btn == b);
+        }
+        applyOutputSourceSelection();
+        refreshOutputSourceStatus();
+    }
+    // Art-Net 输出 tab: 恢复多目标转发列表 (重建表格行)
+    if (o.contains("artnetOutTargets")) {
+        if (auto *at = m_outputTabsData.value(ProtocolType::ArtNet, nullptr)) {
+            at->targets.clear();
+            if (at->tblTargets) at->tblTargets->setRowCount(0);
+            for (const QJsonValue &rv : o.value("artnetOutTargets").toArray()) {
+                const QJsonObject r = rv.toObject();
+                if (r.value("ip").toString().isEmpty()) continue;
+                at->targets.append(qMakePair(r.value("ip").toString(), r.value("port").toInt()));
+                appendArtNetTargetRow(at, at->targets.size() - 1);
+            }
+        }
+    }
+    // DMX512 输出 tab: 恢复多串口行 (数量 → 增删行 → 逐行 enabled/port/universe)
+    if (o.contains("dmxOutputRows")) {
+        if (auto *dt = m_outputTabsData.value(ProtocolType::Dmx512, nullptr)) {
+            const QJsonArray dmxRows = o.value("dmxOutputRows").toArray();
+            const int dmxCount = qBound(1, o.value("dmxOutputCount").toInt(dmxRows.size()), 8);
+            if (dt->spinDmxCount) {
+                const QSignalBlocker blk(dt->spinDmxCount);
+                dt->spinDmxCount->setValue(dmxCount);
+            }
+            rebuildDmxPortRows(dt);
+            for (int i = 0; i < dmxRows.size() && i < dt->dmxPortCombos.size(); ++i) {
+                const QJsonObject r = dmxRows.at(i).toObject();
+                if (QCheckBox *chk = dt->dmxEnables.value(i)) {
+                    const QSignalBlocker blk(chk);
+                    chk->setChecked(r.value("enabled").toBool(true));
+                }
+                const QString port = r.value("port").toString().trimmed();
+                if (QComboBox *cmb = dt->dmxPortCombos.at(i)) {
+                    const QSignalBlocker blk(cmb);
+                    if (!port.isEmpty())
+                        cmb->setCurrentText(port);   // 匹配列表项则同步 currentIndex, 否则保留手输文本
+                }
+                if (QSpinBox *uni = dt->dmxUniverseSpins.value(i)) {
+                    const QSignalBlocker blk(uni);
+                    uni->setValue(r.value("universe").toInt(i));
+                }
+            }
+            refreshDmxPortDupes(dt);
+        }
+    }
+    // 旧配置键 mediaFps / fileRateHeader 不再读取 (帧率自动探测, 时码文件源已移除)
 
     auto selectByText = [](QComboBox *combo, const QString &text) {
         if (!combo || text.isEmpty()) return;
@@ -1023,14 +1196,40 @@ void ArtNetRecorderMainWindow::loadUiConfig() {
         }
         if (idx >= 0) combo->setCurrentIndex(idx);
     };
-    selectByText(m_cmbMidiDevice, o.value("midiIn").toString());
-    selectByText(m_cmbMidiOut, o.value("midiOut").toString());
 
     if (m_cmbClockType) {
-        const int idx = o.value("clockTypeIndex").toInt(0);
-        if (idx >= 0 && idx < m_cmbClockType->count()) m_cmbClockType->setCurrentIndex(idx);
+        // 优先按类型数据恢复 (选项增删不影响), 回退旧索引键
+        if (o.contains("clockTypeData")) {
+            const int idx = m_cmbClockType->findData(o.value("clockTypeData").toInt());
+            if (idx >= 0) m_cmbClockType->setCurrentIndex(idx);
+        } else {
+            const int idx = o.value("clockTypeIndex").toInt(0);
+            if (idx >= 0 && idx < m_cmbClockType->count()) m_cmbClockType->setCurrentIndex(idx);
+        }
     }
+    // MIDI 时间码源: 恢复输入/输出端口选择与"同步输出"勾选
+    selectByText(m_cmbMidiIn,  o.value("midiIn").toString());
+    selectByText(m_cmbMidiOut, o.value("midiOut").toString());
+    if (m_chkMidiThru && o.contains("midiThru"))
+        m_chkMidiThru->setChecked(o.value("midiThru").toBool());
+    // 音视频时间码源: 恢复媒体文件路径
+    if (m_editMediaFile) m_editMediaFile->setText(o.value("mediaFile").toString());
+    // 文件重演: 恢复重演文件路径
+    if (m_editReplayFile) m_editReplayFile->setText(o.value("replayFile").toString());
+    // 重演输出/域恢复 (仅还原选择, 不自动开始重演)
+    if (m_cmbReplayOut && o.contains("replayOut")) {
+        const int idx = m_cmbReplayOut->findData(o.value("replayOut").toInt(-1));
+        if (idx >= 0) m_cmbReplayOut->setCurrentIndex(idx);
+    }
+    if (m_editReplayUniverse) m_editReplayUniverse->setText(o.value("replayUniverse").toString());
+    if (m_chkReplayLiveOut && o.contains("replayLiveOut"))
+        m_chkReplayLiveOut->setChecked(o.value("replayLiveOut").toBool(true));
+    if (m_chkReplayLiveIn)
+        m_chkReplayLiveIn->setChecked(o.value("replayLiveIn").toBool(false));
     updateClockConfigRows();
+    // 启动恢复配置: 源为音视频且媒体文件有效 → 播放器一同加载 (setText 不触发
+    // editingFinished, 需显式同步; 源为其他类型时 syncMediaFileToPlayer 自动跳过)
+    syncMediaFileToPlayer();
 
     // ---- Art-Net → DMX 桥接页 ----
     const QJsonObject b = o.value("bridge").toObject();
@@ -1052,6 +1251,71 @@ void ArtNetRecorderMainWindow::loadUiConfig() {
             if (row.cmbPort)   selectByText(row.cmbPort, r.value("port").toString());
             if (row.spinStart && r.contains("start"))   row.spinStart->setValue(r.value("start").toInt());
             if (row.spinSpan  && r.contains("span"))    row.spinSpan->setValue(r.value("span").toInt());
+            if (row.chkEnabled && r.contains("enabled")) row.chkEnabled->setChecked(r.value("enabled").toBool());
+        }
+    }
+
+    // ---- NPU → DMX512 转换页 ----
+    const QJsonObject n = o.value("np2d").toObject();
+    if (!n.isEmpty()) {
+        if (m_cmbNp2dProto && n.contains("proto"))
+            m_cmbNp2dProto->setCurrentIndex(n.value("proto").toInt());   // 联动默认端口, 随后被 listenPort 覆盖
+        if (m_np2dListenIp && n.contains("listenIp"))
+            m_np2dListenIp->setText(n.value("listenIp").toString());
+        if (m_np2dConsoleIp && n.contains("consoleIp"))
+            m_np2dConsoleIp->setText(n.value("consoleIp").toString());
+        if (m_np2dDevName && n.contains("devName"))
+            m_np2dDevName->setText(n.value("devName").toString());
+        if (m_np2dPairPw && n.contains("pairPw"))
+            m_np2dPairPw->setText(n.value("pairPw").toString());
+        if (m_np2dMac && n.contains("mac"))
+            m_np2dMac->setText(n.value("mac").toString());
+        if (m_np2dListenPort && n.contains("listenPort"))
+            m_np2dListenPort->setValue(n.value("listenPort").toInt());
+        if (m_np2dBreakMode && n.contains("breakMode"))
+            m_np2dBreakMode->setCurrentIndex(n.value("breakMode").toInt());
+        if (m_np2dFeedOut && n.contains("feedOut"))
+            m_np2dFeedOut->setChecked(n.value("feedOut").toBool());
+        if (m_np2dFeedIn && n.contains("feedIn"))
+            m_np2dFeedIn->setChecked(n.value("feedIn").toBool());
+        if (m_np2dLogRx && n.contains("logRx"))
+            m_np2dLogRx->setChecked(n.value("logRx").toBool());
+        const QJsonArray rows = n.value("rows").toArray();
+        for (int i = 0; i < rows.size() && i < kNp2dOuts; ++i) {
+            const QJsonObject r = rows.at(i).toObject();
+            Np2dOutput &row = m_np2dOuts[i];
+            if (row.cmbPort) {
+                const int idx = row.cmbPort->findData(r.value("port").toString());
+                if (idx >= 0) row.cmbPort->setCurrentIndex(idx);
+            }
+            if (row.spinStart && r.contains("start"))    row.spinStart->setValue(r.value("start").toInt());
+            if (row.spinSpan && r.contains("span"))      row.spinSpan->setValue(r.value("span").toInt());
+            if (row.chkEnabled && r.contains("enabled")) row.chkEnabled->setChecked(r.value("enabled").toBool());
+        }
+    }
+
+    // ---- sACN → DMX512 转换页 ----
+    const QJsonObject sbr = o.value("sacnToDmx").toObject();
+    if (!sbr.isEmpty()) {
+        if (m_sbrListenIp && sbr.contains("listenIp"))
+            m_sbrListenIp->setText(sbr.value("listenIp").toString());
+        if (m_sbrListenPort && sbr.contains("listenPort"))
+            m_sbrListenPort->setValue(sbr.value("listenPort").toInt());
+        if (m_sbrBreakMode && sbr.contains("breakMode"))
+            m_sbrBreakMode->setCurrentIndex(sbr.value("breakMode").toInt());
+        if (m_sbrFeedOut && sbr.contains("feedOut"))
+            m_sbrFeedOut->setChecked(sbr.value("feedOut").toBool());
+        if (m_sbrFeedIn && sbr.contains("feedIn"))
+            m_sbrFeedIn->setChecked(sbr.value("feedIn").toBool());
+        if (m_sbrLogAllRx && sbr.contains("logAllRx"))
+            m_sbrLogAllRx->setChecked(sbr.value("logAllRx").toBool());
+        const QJsonArray rows = sbr.value("rows").toArray();
+        for (int i = 0; i < rows.size() && i < kSacnToDmxOuts; ++i) {
+            const QJsonObject r = rows.at(i).toObject();
+            auto &row = m_sbrOuts[i];
+            if (row.cmbPort)   selectByText(row.cmbPort, r.value("port").toString());
+            if (row.spinStart && r.contains("start"))    row.spinStart->setValue(r.value("start").toInt());
+            if (row.spinSpan  && r.contains("span"))     row.spinSpan->setValue(r.value("span").toInt());
             if (row.chkEnabled && r.contains("enabled")) row.chkEnabled->setChecked(r.value("enabled").toBool());
         }
     }
@@ -1187,10 +1451,10 @@ void ArtNetRecorderMainWindow::stopStreamTask(int id) {
 }
 
 // ============================================================
-// 页面 1: 录制仪表盘 — 6 张卡片栅格
-// 左上: 录制引擎状态 / 右上: 时间码源状态
-// 左中: ArtNet DMX 实时 / 右中: 转发输出状态
-// 左下: 配置速览 / 右下: 文件管理快速入口
+// 页面 1: 录制仪表盘 — 三行三列布局 (原"时间码源"独立页并入)
+// 第1行: 录制引擎(列1) | 实时时间码显示(列2) | 时间码源配置(列3)
+// 第2行: 输入源(列1)   | 输出源(列2)         | 媒体播放器(列3)
+// 第3行: 文件管理(列1) | 运行统计(列2)       | 音频波形(列3)
 // ============================================================
 QWidget *ArtNetRecorderMainWindow::buildPageDashboard() {
     auto *page = new QWidget();
@@ -1226,9 +1490,39 @@ QWidget *ArtNetRecorderMainWindow::buildPageDashboard() {
         secRow->addStretch();
         form->addRow(createValLabel(tr("录制时长:")), [&]{ auto *w=new QWidget(); w->setLayout(secRow); return w; }());
 
+        // 录制配置: 输出文件 (.artrec) + Universe 列表 (与 CLI parseUniverseList 同规则)
+        m_editRecFile = new QLineEdit(QDir(QCoreApplication::applicationDirPath())
+                                          .filePath(QStringLiteral("rec_%1.artrec")
+                                                        .arg(QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss"))));
+        m_editRecFile->setPlaceholderText(tr("输出 .artrec 文件路径"));
+        auto *btnBrowse = new QPushButton(tr("浏览…"));
+        btnBrowse->setCursor(Qt::PointingHandCursor);
+        connect(btnBrowse, &QPushButton::clicked, this, [this]{
+            const QString f = QFileDialog::getSaveFileName(this, tr("选择录制输出文件"),
+                                                           m_editRecFile->text(),
+                                                           tr("ArtRec 文件 (*.artrec);;所有文件 (*)"));
+            if (!f.isEmpty()) m_editRecFile->setText(f);
+        });
+        form->addRow(tr("输出文件"), [&]{ auto *w=new QWidget(); auto *h=new QHBoxLayout(w);
+            h->setContentsMargins(0,0,0,0); h->addWidget(m_editRecFile,1); h->addWidget(btnBrowse); return w; }());
+
+        m_editRecUniverse = new QLineEdit(QStringLiteral("0,1,2,3"));
+        m_editRecUniverse->setPlaceholderText(tr("逗号分隔, 如 0,1,2,3"));
+        form->addRow(tr("Universe"), m_editRecUniverse);
+
+        // Art-Net 接收配置 (绑定地址/端口) 行已删除: UI 录制输入统一走"输入数据"页
+        // 已启动的源 (含 Art-Net), 接收参数由该页 Art-Net tab 承担
+
+        // 操作按钮 (复用基类, 改接 RecorderEngine 录制管线)。
+        // 基类把 m_btnStart/m_btnStop 接到了时钟启停槽; 仪表盘上它们承担录制,
+        // 时钟由"时间码源配置"卡自己的启动/停止按钮控制
         auto *btnRow = new QHBoxLayout();
         m_btnStart->setText(tr("▶ 开始录制"));
         m_btnStop->setText(tr("■ 停止录制"));
+        disconnect(m_btnStart, nullptr, this, nullptr);
+        disconnect(m_btnStop, nullptr, this, nullptr);
+        connect(m_btnStart, &QPushButton::clicked, this, &ArtNetRecorderMainWindow::onRecordStartClicked);
+        connect(m_btnStop, &QPushButton::clicked, this, &ArtNetRecorderMainWindow::onRecordStopClicked);
         btnRow->addWidget(m_btnStart);
         btnRow->addWidget(m_btnStop);
         btnRow->addWidget(m_btnReset);
@@ -1237,7 +1531,12 @@ QWidget *ArtNetRecorderMainWindow::buildPageDashboard() {
         root->addWidget(createCard(tr("录制引擎"), body), 0, 0);
     }
 
-    // === 卡片 B: 时间码源 ===
+    // === 卡片 C: 输入源 (下拉选择 + 接收控制 + 该源真实数据信息) ===
+    // 选择入口双通道 (同一状态双向同步): "输入数据"页各 tab 顶部"录制输入源"单选钮 +
+    // 本卡"当前输入源"下拉 (Art-Net/NPU/DMX512/sACN); 本卡"接收控制"按钮直接映射
+    // 选定 tab 的 启动/停止 (startInputTab/stopInputTab)。
+    // 统一路径: 所有源 (含 Art-Net) 均为"输入数据"页已启动的 IProtocolSource,
+    // 由 UI 桥接喂给引擎 (injectExternalInputFrame), 引擎不再创建内置接收器。
     {
         auto *body = new QWidget();
         auto *form = new QFormLayout(body);
@@ -1245,46 +1544,44 @@ QWidget *ArtNetRecorderMainWindow::buildPageDashboard() {
         form->setSpacing(6);
         form->setLabelAlignment(Qt::AlignRight);
 
-        m_lblClockType = new QLabel(tr("--"));
-        m_lblClockType->setProperty("role", "badge");
-        m_lblClockType->setProperty("badge", "idle");
-        form->addRow(createValLabel(tr("时钟类型:")), m_lblClockType);
+        // 当前输入源: 下拉单选 (Art-Net/NPU/DMX512/sACN), 与"输入数据"页各 tab 顶部
+        // "录制输入源"单选钮双向同步 (同一 selectedInputSource 状态, 互斥规则共用)
+        m_cmbInputSrc = new QComboBox();
+        m_cmbInputSrc->addItem(tr("未选择"), int(ProtocolType::Unknown));
+        m_cmbInputSrc->addItem(tr("Art-Net"), int(ProtocolType::ArtNet));
+        m_cmbInputSrc->addItem(tr("NPU"), int(ProtocolType::Npu));
+        m_cmbInputSrc->addItem(tr("DMX512"), int(ProtocolType::Dmx512));
+        m_cmbInputSrc->addItem(tr("sACN"), int(ProtocolType::Sacn));
+        m_cmbInputSrc->setToolTip(tr("选择录制输入源 (与\"输入数据\"页\"录制输入源\"单选钮同步);\n"
+                                     "录制进行中不可换源"));
+        connect(m_cmbInputSrc, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int){
+            const ProtocolType type = ProtocolType(m_cmbInputSrc->currentData().toInt());
+            if (m_engine) { applyInputSourceSelection(); return; }   // 录制中: 回弹当前源
+            for (auto *t : m_inputTabsData)
+                if (t->radioRecSource) t->radioRecSource->setChecked(t->type == type);
+            applyInputSourceSelection();
+            refreshInputSourceStatus();
+        });
+        form->addRow(createValLabel(tr("当前输入源:")), m_cmbInputSrc);
 
-        auto *fpsRow = new QHBoxLayout();
-        m_lblClockFps = createValNumber(tr("--"), 16);
-        fpsRow->addWidget(m_lblClockFps);
-        fpsRow->addWidget(createValLabel(tr("fps")), 0, Qt::AlignBottom);
-        fpsRow->addStretch();
-        form->addRow(createValLabel(tr("帧率:")), [&]{ auto *w=new QWidget(); w->setLayout(fpsRow); return w; }());
-
-        auto *tsRow = new QHBoxLayout();
-        m_lblClockTs = createValNumber(tr("--"), 14);
-        tsRow->addWidget(m_lblClockTs);
-        tsRow->addStretch();
-        form->addRow(createValLabel(tr("时间戳 (us):")), [&]{ auto *w=new QWidget(); w->setLayout(tsRow); return w; }());
-
-        auto *frameIdxRow = new QHBoxLayout();
-        m_lblClockFrameIdx = createValNumber(tr("--"), 16);
-        frameIdxRow->addWidget(m_lblClockFrameIdx);
-        frameIdxRow->addStretch();
-        form->addRow(createValLabel(tr("帧序号:")), [&]{ auto *w=new QWidget(); w->setLayout(frameIdxRow); return w; }());
-
-        auto *tickRow = new QHBoxLayout();
-        m_lblClockCount = createValNumber(tr("0"), 14);
-        tickRow->addWidget(m_lblClockCount);
-        tickRow->addStretch();
-        form->addRow(createValLabel(tr("总 Tick:")), [&]{ auto *w=new QWidget(); w->setLayout(tickRow); return w; }());
-
-        root->addWidget(createCard(tr("时间码源"), body), 0, 1);
-    }
-
-    // === 卡片 C: ArtNet DMX 实时 ===
-    {
-        auto *body = new QWidget();
-        auto *form = new QFormLayout(body);
-        form->setContentsMargins(0, 0, 0, 0);
-        form->setSpacing(6);
-        form->setLabelAlignment(Qt::AlignRight);
+        // 接收控制: 直接映射"输入数据"页选定 tab 的 启动/停止 按钮 (同一 startInputTab/stopInputTab)
+        auto *ioRow = new QHBoxLayout();
+        m_btnInputStart = new QPushButton(tr("▶ 开始接收"));
+        m_btnInputStart->setProperty("action", "start");
+        m_btnInputStop  = new QPushButton(tr("■ 停止"));
+        m_btnInputStop->setProperty("action", "stop");
+        m_btnInputStart->setEnabled(false);   // 初始未选择 → 禁用, 由 refreshInputSourceStatus 接管
+        m_btnInputStop->setEnabled(false);
+        connect(m_btnInputStart, &QPushButton::clicked, this, [this]{
+            if (auto *tab = m_inputTabsData.value(selectedInputSource(), nullptr)) startInputTab(tab);
+        });
+        connect(m_btnInputStop, &QPushButton::clicked, this, [this]{
+            if (auto *tab = m_inputTabsData.value(selectedInputSource(), nullptr)) stopInputTab(tab);
+        });
+        ioRow->addWidget(m_btnInputStart);
+        ioRow->addWidget(m_btnInputStop);
+        ioRow->addStretch();
+        form->addRow(createValLabel(tr("接收控制:")), [&]{ auto *w=new QWidget(); w->setLayout(ioRow); return w; }());
 
         m_lblArtNetStatus = new QLabel(tr("未启动"));
         m_lblArtNetStatus->setProperty("role", "badge");
@@ -1293,7 +1590,7 @@ QWidget *ArtNetRecorderMainWindow::buildPageDashboard() {
 
         m_lblArtNetPort = new QLabel(tr("6454"));
         m_lblArtNetPort->setProperty("role", "val-number-sm");
-        form->addRow(createValLabel(tr("监听端口:")), m_lblArtNetPort);
+        form->addRow(createValLabel(tr("端口/通道:")), m_lblArtNetPort);
 
         auto *pktRow = new QHBoxLayout();
         m_lblArtNetPkts = createValNumber(tr("0"), 16);
@@ -1311,68 +1608,264 @@ QWidget *ArtNetRecorderMainWindow::buildPageDashboard() {
         m_lblLastUniverseData->setToolTip(tr("最近收到的 DMX 前 16 字节 (HEX)"));
         form->addRow(createValLabel(tr("数据预览:")), m_lblLastUniverseData);
 
-        root->addWidget(createCard(tr("ArtNet DMX 实时"), body), 1, 0);
+        root->addWidget(createCard(tr("输入源"), body), 1, 0);
     }
 
-    // === 卡片 D: 转发输出状态 ===
+    // === 卡片 D: 输出源 (下拉选择 + 转发控制 + 转发状态/计数) ===
+    // 选择入口双通道 (同一状态双向同步): "输出数据"页"转发输出源"单选钮 + tab 上方
+    // "无输出 (仅录制)"条 + 本卡"当前输出源"下拉 (共 5 项); 本卡"转发控制"按钮
+    // 直接映射选定 tab 的 启动/停止 (startOutputTab/stopOutputTab)。
+    // 录制启动时若选定 Sink 未运行则用页面现有配置自动启动, 停录同时停掉 (手动启动的不动);
+    // 录制帧由 UI 层在每帧回调时喂给选定 Sink (forwardRecordedFrame)
     {
         auto *body = new QWidget();
-        auto *v = new QVBoxLayout(body);
-        v->setContentsMargins(0, 0, 0, 0);
-        v->setSpacing(8);
+        auto *form = new QFormLayout(body);
+        form->setContentsMargins(0, 0, 0, 0);
+        form->setSpacing(6);
+        form->setLabelAlignment(Qt::AlignRight);
 
-        m_lblOutputStatus = new QLabel(tr("未配置"));
+        // 当前输出源: 下拉单选 (无输出/Art-Net/NPU/DMX512/sACN 共 5 项), 与"输出数据"页
+        // "无输出 (仅录制)"条 + 各 tab 顶部"转发输出源"单选钮双向同步 (同一 selectedOutputSource 状态)
+        m_cmbOutputSrc = new QComboBox();
+        m_cmbOutputSrc->addItem(tr("无输出 (仅录制)"), int(ProtocolType::Unknown));
+        m_cmbOutputSrc->addItem(tr("Art-Net"), int(ProtocolType::ArtNet));
+        m_cmbOutputSrc->addItem(tr("NPU"), int(ProtocolType::Npu));
+        m_cmbOutputSrc->addItem(tr("DMX512"), int(ProtocolType::Dmx512));
+        m_cmbOutputSrc->addItem(tr("sACN"), int(ProtocolType::Sacn));
+        m_cmbOutputSrc->setToolTip(tr("选择录制转发目标 (与\"输出数据\"页\"转发输出源\"单选钮及\n"
+                                      "\"无输出 (仅录制)\"同步); 录制进行中不可换目标"));
+        connect(m_cmbOutputSrc, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int){
+            const ProtocolType type = ProtocolType(m_cmbOutputSrc->currentData().toInt());
+            if (m_engine) { applyOutputSourceSelection(); return; }   // 录制中: 回弹当前目标
+            for (auto *t : m_outputTabsData)
+                if (t->radioFwdSource) t->radioFwdSource->setChecked(t->type == type);
+            if (m_rbNoOutput) m_rbNoOutput->setChecked(type == ProtocolType::Unknown);
+            applyOutputSourceSelection();
+            refreshOutputSourceStatus();
+        });
+        form->addRow(createValLabel(tr("当前输出源:")), m_cmbOutputSrc);
+
+        // 转发控制: 直接映射"输出数据"页选定 tab 的 启动/停止 按钮 (同一 startOutputTab/stopOutputTab;
+        // "无输出"无对应 tab, 两键均禁用)
+        auto *fwdRow = new QHBoxLayout();
+        m_btnOutputStart = new QPushButton(tr("▶ 启动输出"));
+        m_btnOutputStart->setProperty("action", "start");
+        m_btnOutputStop  = new QPushButton(tr("■ 停止"));
+        m_btnOutputStop->setProperty("action", "stop");
+        m_btnOutputStart->setEnabled(false);   // 初始"无输出" → 禁用, 由 refreshOutputSourceStatus 接管
+        m_btnOutputStop->setEnabled(false);
+        connect(m_btnOutputStart, &QPushButton::clicked, this, [this]{
+            if (auto *tab = m_outputTabsData.value(selectedOutputSource(), nullptr)) startOutputTab(tab);
+        });
+        connect(m_btnOutputStop, &QPushButton::clicked, this, [this]{
+            if (auto *tab = m_outputTabsData.value(selectedOutputSource(), nullptr)) stopOutputTab(tab);
+        });
+        fwdRow->addWidget(m_btnOutputStart);
+        fwdRow->addWidget(m_btnOutputStop);
+        fwdRow->addStretch();
+        form->addRow(createValLabel(tr("转发控制:")), [&]{ auto *w=new QWidget(); w->setLayout(fwdRow); return w; }());
+
+        m_lblOutputStatus = new QLabel(tr("不转发"));
         m_lblOutputStatus->setProperty("role", "badge");
         m_lblOutputStatus->setProperty("badge", "idle");
-        v->addWidget(m_lblOutputStatus, 0, Qt::AlignLeft);
+        form->addRow(createValLabel(tr("状态:")), m_lblOutputStatus);
 
-        // 3 个预设输出目标卡片 (纯展示, 连接时点亮)
-        auto *grid = new QGridLayout();
-        grid->setSpacing(8);
+        m_lblOutPort = new QLabel(tr("--"));
+        m_lblOutPort->setProperty("role", "val-number-sm");
+        form->addRow(createValLabel(tr("端口/通道:")), m_lblOutPort);
 
-        auto makeTargetRow = [](const QString &name, const QString &colorStyle) {
-            auto *box = new QFrame();
-            box->setObjectName("targetBox");   // 限定选择器, 避免 QFrame 样式命中内部 QLabel
-            box->setStyleSheet(QString(
-                "QFrame#targetBox { background-color: #122034; border: 1px solid #2a3f55; border-radius: 4px; padding: 6px; }"
-            ));
-            auto *inner = new QVBoxLayout(box);
-            inner->setContentsMargins(8, 6, 8, 6);
-            auto *n = new QLabel(name);
-            n->setStyleSheet(colorStyle.isEmpty() ? "color: #8899aa; font-weight: bold;" : colorStyle);
-            inner->addWidget(n);
-            return box;
-        };
+        m_lblFwdSent = new QLabel(tr("已转发 0 包"));
+        form->addRow(createValLabel(tr("转发计数:")), m_lblFwdSent);
 
-        grid->addWidget(makeTargetRow(tr("ArtNet Sender"), "color: #00d4ff; font-weight: bold;"), 0, 0);
-        grid->addWidget(makeTargetRow(tr("DMX512 Sender"), "color: #ffa726; font-weight: bold;"), 0, 1);
-        grid->addWidget(makeTargetRow(tr("NPU Sender"), "color: #ba68c8; font-weight: bold;"), 0, 2);
+        m_lblOutLastUniverse = new QLabel(tr("--"));
+        m_lblOutLastUniverse->setProperty("role", "val-number-sm");
+        form->addRow(createValLabel(tr("最近 Universe:")), m_lblOutLastUniverse);
 
-        v->addLayout(grid);
-        v->addStretch();
+        m_lblOutDataHex = new QLabel(tr("--"));
+        m_lblOutDataHex->setStyleSheet("font-family: Consolas, monospace; color: #00d4ff;");
+        m_lblOutDataHex->setWordWrap(true);
+        m_lblOutDataHex->setToolTip(tr("最近发送帧的 DMX 前 16 字节 (HEX)"));
+        form->addRow(createValLabel(tr("数据预览:")), m_lblOutDataHex);
 
-        root->addWidget(createCard(tr("转发输出"), body), 1, 1);
+        root->addWidget(createCard(tr("输出源"), body), 1, 1);
     }
 
-    // === 卡片 E: 文件管理快速入口 ===
+    // === 卡片 E: 文件重演 — .artrec 重演 (内建时钟 / 当前时间源 双模式) ===
     {
         auto *body = new QWidget();
         auto *v = new QVBoxLayout(body);
         v->setContentsMargins(0, 0, 0, 0);
         v->setSpacing(8);
 
-        auto *btnOpen = new QPushButton(tr("📂 打开 .artrec 文件"), body);
-        btnOpen->setProperty("action", "icon");
-        connect(btnOpen, &QPushButton::clicked, this, &ArtNetRecorderMainWindow::onBtnOpenFileClicked);
-        v->addWidget(btnOpen);
+        auto *fileRow = new QHBoxLayout();
+        m_editReplayFile = new QLineEdit(body);
+        m_editReplayFile->setPlaceholderText(tr("重演 .artrec 文件路径"));
+        m_btnReplayBrowse = new QPushButton(tr("浏览…"), body);
+        auto *btnBrowse = m_btnReplayBrowse;
+        btnBrowse->setProperty("action", "icon");
+        connect(btnBrowse, &QPushButton::clicked, this, [this]{
+            const QString f = QFileDialog::getOpenFileName(this, tr("选择重演文件"),
+                            m_editReplayFile->text(), tr("ArtRec Files (*.artrec);;All (*)"));
+            if (!f.isEmpty()) m_editReplayFile->setText(f);
+        });
+        fileRow->addWidget(m_editReplayFile, 1);
+        fileRow->addWidget(btnBrowse);
+        v->addLayout(fileRow);
 
-        auto *btnPlay = new QPushButton(tr("▶ 模拟回放文件"), body);
-        btnPlay->setProperty("action", "icon");
-        connect(btnPlay, &QPushButton::clicked, this, &ArtNetRecorderMainWindow::onBtnPlayFileClicked);
-        v->addWidget(btnPlay);
+        // 文件信息回显: 选中/输入路径后读 .artrec 头 → 帧率/时长/总帧数
+        m_lblReplayFileInfo = new QLabel(tr("文件信息: --"), body);
+        m_lblReplayFileInfo->setStyleSheet("color: #7f96b0; font-size: 11px;");
+        v->addWidget(m_lblReplayFileInfo);
+        connect(m_editReplayFile, &QLineEdit::textChanged, this,
+                [this]{ refreshReplayFileInfo(); });
+
+        auto *outRow = new QHBoxLayout();
+        outRow->addWidget(new QLabel(tr("重演输出:")));
+        m_cmbReplayOut = new QComboBox(body);
+        m_cmbReplayOut->addItem(tr("无 (仅显示)"), int(ProtocolType::Unknown));
+        m_cmbReplayOut->addItem(tr("Art-Net"), int(ProtocolType::ArtNet));
+        m_cmbReplayOut->addItem(tr("NPU"), int(ProtocolType::Npu));
+        m_cmbReplayOut->addItem(tr("DMX512"), int(ProtocolType::Dmx512));
+        m_cmbReplayOut->addItem(tr("sACN"), int(ProtocolType::Sacn));
+        m_cmbReplayOut->setToolTip(tr("重演帧发送到的输出协议 (自动拉起该输出); 无=仅输入页显示不发送"));
+        outRow->addWidget(m_cmbReplayOut, 1);
+        outRow->addWidget(new QLabel(tr("重演域:")));
+        m_editReplayUniverse = new QLineEdit(body);
+        m_editReplayUniverse->setPlaceholderText(tr("逗号分隔, 空=全部域"));
+        m_editReplayUniverse->setMaximumWidth(140);
+        m_editReplayUniverse->setToolTip(tr("只重演列表内 Universe (按文件编码域值匹配), 空 = 文件全部域"));
+        outRow->addWidget(m_editReplayUniverse);
+        v->addLayout(outRow);
+
+        m_chkReplayExtClock = new QCheckBox(tr("采用当前时间源"), body);
+        m_chkReplayExtClock->setToolTip(tr("勾选: 时间源在运行 → 重演按其逐帧推进 (时间码跟随驱动源);\n"
+                                           "时间源未运行 → 重演专用时钟按文件帧率推进 (不触发录制);\n"
+                                           "不勾选: 内建时钟源按文件原始帧率播放 (输入页 ArtRecFile 源)"));
+        auto *chkRow = new QHBoxLayout();
+        chkRow->addWidget(m_chkReplayExtClock);
+        m_chkReplayLiveOut = new QCheckBox(tr("实时数据输出"), body);
+        m_chkReplayLiveOut->setChecked(true);
+        m_chkReplayLiveOut->setToolTip(tr("勾选: 重演播放帧按域写入\"实时输出\"页 (与重演输出是否发送无关,\n"
+                                          "\"无(仅显示)\"也可查看通道数据); 不勾选: 不写入"));
+        chkRow->addWidget(m_chkReplayLiveOut);
+        m_chkReplayLiveIn = new QCheckBox(tr("实时输入数据"), body);
+        m_chkReplayLiveIn->setChecked(false);
+        m_chkReplayLiveIn->setToolTip(tr("勾选: 重演播放帧同时写入\"实时输入\"页, 把重演文件当作实时数据输入源\n"
+                                         "(导航\"实时输入 ● 有数据\"随之点亮); 不勾选: 重演不计入实时输入"));
+        chkRow->addWidget(m_chkReplayLiveIn);
+        chkRow->addStretch();
+        v->addLayout(chkRow);
+
+        auto *btnRow = new QHBoxLayout();
+        m_btnReplayStart = new QPushButton(tr("▶ 开始重演"), body);
+        m_btnReplayStart->setProperty("action", "start");
+        m_btnReplayStop = new QPushButton(tr("■ 停止"), body);
+        m_btnReplayStop->setProperty("action", "stop");
+        btnRow->addWidget(m_btnReplayStart);
+        btnRow->addWidget(m_btnReplayStop);
+        btnRow->addStretch();
+        v->addLayout(btnRow);
+
+        auto *stRow = new QHBoxLayout();
+        m_lblReplayState = new QLabel(tr("空闲"), body);
+        m_lblReplayState->setProperty("role", "badge");
+        m_lblReplayState->setProperty("badge", "idle");
+        m_lblReplayInfo = new QLabel(tr("--"), body);
+        stRow->addWidget(m_lblReplayState);
+        stRow->addSpacing(8);
+        stRow->addWidget(m_lblReplayInfo, 1);
+        v->addLayout(stRow);
+
+        auto *tcRow = new QHBoxLayout();
+        m_lblReplayTs = new QLabel(tr("SMPTE: --"), body);
+        m_lblReplayTs->setProperty("role", "badge");
+        m_lblReplayTs->setProperty("badge", "info");
+        m_lblReplayFrame = new QLabel(tr("帧: --"), body);
+        tcRow->addWidget(m_lblReplayTs);
+        tcRow->addSpacing(8);
+        tcRow->addWidget(m_lblReplayFrame);
+        tcRow->addStretch();
+        v->addLayout(tcRow);
+
+        connect(m_btnReplayStart, &QPushButton::clicked, this, [this]{
+            const QString path = m_editReplayFile->text().trimmed();
+            if (path.isEmpty() || !QFileInfo::exists(path)) {
+                logError(tr("请先选择有效的重演文件")); return;
+            }
+            // 重演输出 + 域: 重演帧按所选输出协议发送 (域列表空 = 文件全部域);
+            // 输出未启动时自动拉起 (startOutputTab), "无 (仅显示)" 则只走输入页显示
+            const ProtocolType outType = ProtocolType(m_cmbReplayOut->currentData().toInt());
+            m_replayOutTab = m_outputTabsData.value(outType, nullptr);
+            if (outType != ProtocolType::Unknown && !m_replayOutTab) {
+                logError(tr("重演输出不可用")); return;
+            }
+            m_replayUniFilter.clear();
+            const QStringList parts = m_editReplayUniverse->text().split(',', Qt::SkipEmptyParts);
+            for (const QString &p : parts) m_replayUniFilter.append(quint16(p.trimmed().toUInt()));
+            if (m_replayOutTab && !m_replayOutTab->sink) startOutputTab(m_replayOutTab);
+            auto *tab = m_inputTabsData.value(ProtocolType::ArtRecFile, nullptr);
+            if (m_chkReplayExtClock->isChecked()) {
+                // 当前时间源模式: 时间源在运行 → 跟随它逐帧推进; 未运行 → 启动重演专用时钟
+                // (帧率 = 当前时间源配置), 不代点时间码源配置卡按键 — 该按键 = 录制一体,
+                // 代点会引入输出文件/输入源等无关校验错误
+                if (m_replayExtActive) return;
+                if (!m_replayReader.open(path)) {
+                    logError(tr("重演文件打开失败: %1").arg(path)); return;
+                }
+                m_replayExtActive = true;
+                m_replayExtFrame  = 0;
+                if (m_clock && m_clock->isRunning()) {
+                    logSuccess(tr("重演开始 (跟随当前时间源): %1").arg(path));
+                } else {
+                    logSuccess(tr("重演开始 (重演专用时钟, 帧率跟随文件): %1").arg(path));
+                    startReplayOwnClock();
+                }
+                refreshReplayUi();
+            } else {
+                // 内建时钟模式: 不依赖时间源, 复用"输入数据"页 ArtRecFile 源按文件帧率播放;
+                // 其他输入源运行不冲突 (重演帧只发往"重演输出", 与录制输入选择无关);
+                // 再次点击开始重演 = 从头重播 (先停旧源再启)
+                if (!tab) return;
+                if (tab->source) stopInputTab(tab);
+                tab->editFilePath->setText(path);
+                startInputTab(tab);
+                m_replayBuiltinActive = (tab->source != nullptr);
+                refreshReplayUi();
+            }
+            // 输出源跟随重演输出: 仪表盘/输出页选择切到重演输出协议 (录制中锁定不换);
+            // 记住重演前选择, 重演结束 (主动停止/播完/联动停止) 时统一恢复
+            if (m_replayExtActive || m_replayBuiltinActive) {
+                m_replayPrevOutSrc = selectedOutputSource();
+                setSelectedOutputSource(outType);
+                m_replayOutFollowed = true;
+            }
+            // 播放器联动: 已加载媒体时从头同步播放 (重演=录制文件回放, 音视频作画面参照)
+            if (m_mediaPlayer && !m_mediaPlayer->filePath().isEmpty()) {
+                m_mediaPlayer->seekTo(0);
+                m_mediaPlayer->play();
+            }
+        });
+        connect(m_btnReplayStop, &QPushButton::clicked, this, [this]{
+            if (m_replayExtActive) {
+                m_replayExtActive = false;
+                stopReplayOwnClock();
+                m_replayReader.close();
+                logInfo(tr("重演停止 (当前时间源)"));
+            }
+            if (m_replayBuiltinActive) {
+                if (auto *tab = m_inputTabsData.value(ProtocolType::ArtRecFile, nullptr))
+                    if (tab->source) stopInputTab(tab);
+                m_replayBuiltinActive = false;
+            }
+            m_replayOutTab = nullptr;
+            m_replayUniFilter.clear();
+            // 播放器联动: 重演停止 → 媒体播放一同停止
+            if (m_mediaPlayer && !m_mediaPlayer->filePath().isEmpty()) m_mediaPlayer->stop();
+            refreshReplayUi();
+        });
 
         v->addStretch();
-        root->addWidget(createCard(tr("文件管理"), body), 2, 0);
+        root->addWidget(createCard(tr("文件重演"), body), 2, 0);
     }
 
     // === 卡片 F: 时钟 Tick 分布 ===
@@ -1397,34 +1890,33 @@ QWidget *ArtNetRecorderMainWindow::buildPageDashboard() {
         statRow->addStretch();
         form->addRow(createValLabel(tr("ArtNet 接收率:")), [&]{ auto *w=new QWidget(); w->setLayout(statRow); return w; }());
 
-        // 保存引用给 tickUpdate — 简化: 不存成员, 用已有 m_lblArtNetPkts + m_lblClockFps 近似
+        // 保存引用给 tickUpdate — 简化: 不存成员, 用已有 m_lblArtNetPkts 近似
         // 实际有效 fps 计算太复杂, 先略过
 
-        form->addRow(createValLabel(tr("提示:")), new QLabel(tr("时间码源页可切换更多时钟类型")));
+        form->addRow(createValLabel(tr("提示:")), new QLabel(tr("左侧\"时间码源配置\"卡可切换更多时钟类型")));
 
         root->addWidget(createCard(tr("运行统计"), body), 2, 1);
     }
 
-    // 3 行 x 2 列栅格, 等宽
-    root->setColumnStretch(0, 1);
-    root->setColumnStretch(1, 1);
-    root->setRowStretch(0, 1);
-    root->setRowStretch(1, 1);
-    root->setRowStretch(2, 1);
+    // === 时间码源卡片 (原独立页并入): 实时显示卡(列2 第1行) / 配置卡(列3 第1行) / 播放器+波形(列3) ===
+    // (计数卡已移除: 状态/帧数与录制引擎卡重复)
+    integrateClockCards(root);
+
+    // 三列栅格: 三行布局, 列宽均衡 (播放器列保证 16:9 可用宽度)
+    root->setColumnStretch(0, 10);
+    root->setColumnStretch(1, 10);
+    root->setColumnStretch(2, 12);
+    for (int r = 0; r <= 2; ++r) root->setRowStretch(r, 1);
 
     return page;
 }
 
 // ============================================================
-// 页面 2: 时间码源 — 时钟参数配置面板
+// 时间码源卡片 (原独立页并入录制仪表盘): 配置卡 → 列3 第1行,
+// 实时时间码显示卡 → 列2 第1行, 媒体播放器 → 列3 第2行, 音频波形 → 列3 第3行。
+// (计数卡已移除; 大数字显示卡按需求恢复, 只做显示不参与逻辑)
 // ============================================================
-QWidget *ArtNetRecorderMainWindow::buildPageSyncClock() {
-    auto *page = new QWidget();
-    auto *root = new QGridLayout(page);
-    root->setContentsMargins(16, 16, 16, 16);
-    root->setHorizontalSpacing(14);
-    root->setVerticalSpacing(14);
-
+void ArtNetRecorderMainWindow::integrateClockCards(QGridLayout *root) {
     // === 配置卡片 (时间码源单选) ===
     {
         auto *body = new QWidget();
@@ -1440,16 +1932,14 @@ QWidget *ArtNetRecorderMainWindow::buildPageSyncClock() {
         m_cmbClockType = new QComboBox(body);
         m_cmbClockType->addItem(tr("Internal Timer (内部定时器)"),
                                 int(SyncClockType::InternalTimer));
-        m_cmbClockType->addItem(tr("ArtNet TimeCode (OP 0x0D)"),
-                                int(SyncClockType::ArtNetTimeCode));
-        m_cmbClockType->addItem(tr("MIDI Time Code"),
+        m_cmbClockType->addItem(tr("MIDI Time Code (MIDI时间码)"),
                                 int(SyncClockType::MidiMTC));
         m_cmbClockType->addItem(tr("Audio File / LTC (音频时间码)"),
                                 int(SyncClockType::AudioFile));
         m_cmbClockType->addItem(tr("Video File (视频时间码)"),
                                 int(SyncClockType::VideoFile));
-        m_cmbClockType->addItem(tr("Timecode File (.tc/.lts)"),
-                                int(SyncClockType::TimecodeFile));
+        // "ArtNet TimeCode / Timecode File" 选项已从 UI 移除
+        // (引擎/工厂侧仍支持这些类型)
         selForm->addRow(tr("时间码源 (单选):"), m_cmbClockType);
 
         auto *hint = new QLabel(tr("一次只能选择一个时间码源, 切换后仅显示该源需要的配置项"));
@@ -1474,26 +1964,11 @@ QWidget *ArtNetRecorderMainWindow::buildPageSyncClock() {
         }
         v->addWidget(m_grpClockTimer);
 
-        // --- 配置组 2: ArtNet TimeCode ---
-        m_grpClockArtNet = new QWidget(body);
-        {
-            auto *f = new QFormLayout(m_grpClockArtNet);
-            f->setContentsMargins(0, 0, 0, 0);
-            f->setSpacing(12);
-            f->setLabelAlignment(Qt::AlignRight);
+        // 原"配置组 2: ArtNet TimeCode"已删除 (该时间码源已从 UI 移除);
+        // 绑定地址/ArtNet 端口控件迁移至仪表盘"录制引擎"卡
 
-            m_editBindAddr = new QLineEdit(m_grpClockArtNet);
-            m_editBindAddr->setText("0.0.0.0");
-            f->addRow(tr("绑定地址:"), m_editBindAddr);
-
-            m_spinArtNetPort = new QSpinBox(m_grpClockArtNet);
-            m_spinArtNetPort->setRange(1024, 65535);
-            m_spinArtNetPort->setValue(6454);
-            f->addRow(tr("ArtNet 端口:"), m_spinArtNetPort);
-        }
-        v->addWidget(m_grpClockArtNet);
-
-        // --- 配置组 3: MIDI Time Code ---
+        // --- 配置组: MIDI Time Code (仅两项: 输入端口 + 同步输出端口) ---
+        // 启停为信号驱动: 启动=等待 MTC, 首帧到达自动开录, 中断 >2s 自动停止
         m_grpClockMidi = new QWidget(body);
         {
             auto *f = new QFormLayout(m_grpClockMidi);
@@ -1501,66 +1976,31 @@ QWidget *ArtNetRecorderMainWindow::buildPageSyncClock() {
             f->setSpacing(12);
             f->setLabelAlignment(Qt::AlignRight);
 
-            auto *midiRow = new QHBoxLayout();
-            m_cmbMidiDevice = new QComboBox(m_grpClockMidi);
-            m_btnRefreshMidi = new QPushButton(tr("刷新"), m_grpClockMidi);
-            m_btnRefreshMidi->setProperty("action", "icon");
-            connect(m_btnRefreshMidi, &QPushButton::clicked, this,
-                    &ArtNetRecorderMainWindow::refreshMidiDevices);
-            midiRow->addWidget(m_cmbMidiDevice, 1);
-            midiRow->addWidget(m_btnRefreshMidi);
-            f->addRow(tr("MIDI 输入设备:"),
-                      [&]{ auto *w = new QWidget(m_grpClockMidi); w->setLayout(midiRow); return w; }());
+            m_cmbMidiIn = new QComboBox(m_grpClockMidi);
+            fillMidiDeviceList(m_cmbMidiIn, true);
+            f->addRow(tr("MIDI 输入端口:"), m_cmbMidiIn);
 
-            m_spinMidiChannel = new QSpinBox(m_grpClockMidi);
-            m_spinMidiChannel->setRange(0, 15);
-            f->addRow(tr("MTC 通道 (0-15):"), m_spinMidiChannel);
-
-            // --- 内建 MTC 模拟发送: 往虚拟端口发 quarter-frame, 用于验证输入链路 ---
-            auto *outRow = new QHBoxLayout();            m_cmbMidiOut = new QComboBox(m_grpClockMidi);
-            auto *btnRefreshOut = new QPushButton(tr("刷新"), m_grpClockMidi);
-            btnRefreshOut->setProperty("action", "icon");
-            connect(btnRefreshOut, &QPushButton::clicked, this,
-                    &ArtNetRecorderMainWindow::refreshMidiOutDevices);
+            auto *outRow = new QHBoxLayout();
+            outRow->setContentsMargins(0, 0, 0, 0);
+            m_chkMidiThru = new QCheckBox(tr("同步输出"), m_grpClockMidi);
+            m_cmbMidiOut = new QComboBox(m_grpClockMidi);
+            fillMidiDeviceList(m_cmbMidiOut, false);
+            outRow->addWidget(m_chkMidiThru);
             outRow->addWidget(m_cmbMidiOut, 1);
-            outRow->addWidget(btnRefreshOut);
-            f->addRow(tr("模拟输出端口:"),
-                      [&]{ auto *w = new QWidget(m_grpClockMidi); w->setLayout(outRow); return w; }());
+            outRow->addStretch();
+            f->addRow(tr("MIDI 输出端口:"), [&]{ auto *w=new QWidget(); w->setLayout(outRow); return w; }());
 
-            auto *tcRow = new QHBoxLayout();
-            tcRow->setSpacing(6);
-            auto makeSpin = [&](int maxV) {
-                auto *sp = new QSpinBox(m_grpClockMidi);
-                sp->setRange(0, maxV);
-                sp->setValue(0);
-                sp->setFixedWidth(54);
-                return sp;
-            };
-            m_spinMtcH = makeSpin(23);
-            m_spinMtcM = makeSpin(59);
-            m_spinMtcS = makeSpin(59);
-            m_spinMtcF = makeSpin(29);
-            const char *tcLabels[4] = {"H", "M", "S", "F"};
-            QSpinBox *tcSpins[4] = {m_spinMtcH, m_spinMtcM, m_spinMtcS, m_spinMtcF};
-            for (int i = 0; i < 4; ++i) {
-                auto *lb = new QLabel(tcLabels[i], m_grpClockMidi);
-                lb->setStyleSheet("color:#7f8fa6;font-size:11px;");
-                tcRow->addWidget(lb);
-                tcRow->addWidget(tcSpins[i]);
-            }
-            tcRow->addStretch();
-            f->addRow(tr("起始时间码:"),
-                      [&]{ auto *w = new QWidget(m_grpClockMidi); w->setLayout(tcRow); return w; }());
-
-            m_btnMtcSend = new QPushButton(tr("▶ 开始模拟发送"), m_grpClockMidi);
-            m_btnMtcSend->setProperty("action", "start");
-            connect(m_btnMtcSend, &QPushButton::clicked, this,
-                    &ArtNetRecorderMainWindow::toggleMtcSimulation);
-            f->addRow(tr("MTC 模拟:"), m_btnMtcSend);
+            auto *midiHint = new QLabel(tr("勾选\"同步输出\"后, 收到的 MTC 消息原样转发到输出端口 (供下游设备同步)"));
+            midiHint->setStyleSheet("color: #4b6584; font-size: 11px;");
+            midiHint->setWordWrap(true);
+            f->addRow(QString(), midiHint);
         }
         v->addWidget(m_grpClockMidi);
 
-        // --- 配置组 4: 文件类时间码 ---
+        // --- 配置组: 文件类时间码 (音频/视频源专用, 仅媒体文件一行) ---
+        // 该"媒体文件"= 联动录制的主时钟文件: 播放器 ▶ 时由播放器播放它,
+        // PlayerSyncClock 以播放器位置驱动引擎录制; 启停只认播放器按键,
+        // 不存在循环播放, 播完 (mediaEnded) 自动停录
         m_grpClockFile = new QWidget(body);
         {
             auto *f = new QFormLayout(m_grpClockFile);
@@ -1570,7 +2010,7 @@ QWidget *ArtNetRecorderMainWindow::buildPageSyncClock() {
 
             auto *fileRow = new QHBoxLayout();
             m_editMediaFile = new QLineEdit(m_grpClockFile);
-            m_editMediaFile->setPlaceholderText(tr("视频/音频/.tc 文件路径"));
+            m_editMediaFile->setPlaceholderText(tr("视频/音频文件路径"));
             m_btnBrowseMedia = new QPushButton(tr("浏览..."), m_grpClockFile);
             m_btnBrowseMedia->setProperty("action", "icon");
             connect(m_btnBrowseMedia, &QPushButton::clicked, m_grpClockFile, [this]{
@@ -1580,64 +2020,53 @@ QWidget *ArtNetRecorderMainWindow::buildPageSyncClock() {
                     filter = tr("音频文件 (*.wav *.mp3 *.flac *.aac *.m4a *.ogg);;所有文件 (*.*)");
                 else if (type == SyncClockType::VideoFile)
                     filter = tr("视频文件 (*.mp4 *.mov *.mkv *.avi *.webm *.m4v);;所有文件 (*.*)");
-                else if (type == SyncClockType::TimecodeFile)
-                    filter = tr("时间码文件 (*.tc *.lts *.srt *.txt);;所有文件 (*.*)");
 
-                const QString p = QFileDialog::getOpenFileName(this, tr("选择媒体/时间码文件"), QString(), filter);
+                const QString p = QFileDialog::getOpenFileName(this, tr("选择媒体文件"), QString(), filter);
                 if (p.isEmpty()) return;
                 m_editMediaFile->setText(p);
-                // 音视频源: 同步载入播放器 (显示画面/波形)
-                if (m_mediaPlayer && type != SyncClockType::TimecodeFile) {
-                    m_mediaPlayer->openFile(p);
-                    logInfo(tr("已载入媒体: %1").arg(QFileInfo(p).fileName()));
-                }
+                syncMediaFileToPlayer();   // 单向同步: 右侧播放器跟随加载 (不自动播放)
             });
             fileRow->addWidget(m_editMediaFile, 1);
             fileRow->addWidget(m_btnBrowseMedia);
             f->addRow(tr("媒体文件:"), [&]{ auto *w=new QWidget(m_grpClockFile); w->setLayout(fileRow); return w; }());
-
-            m_spinFileFps = new QSpinBox(m_grpClockFile);
-            m_spinFileFps->setRange(1, 120);
-            m_spinFileFps->setValue(30);
-            connect(m_spinFileFps, QOverload<int>::of(&QSpinBox::valueChanged), this,
-                    [this](int v) { if (m_mediaPlayer) m_mediaPlayer->setTimecodeFrameRate(v); });
-            f->addRow(tr("媒体时码帧率:"), m_spinFileFps);
-
-            m_chkFileRateHeader = new QCheckBox(tr("文件首行包含 FPS 头"), m_grpClockFile);
-            m_chkFileRateHeader->setChecked(true);
-            f->addRow(tr("时间码格式:"), m_chkFileRateHeader);
-
-            m_chkLoopOnEnd = new QCheckBox(tr("到达末尾后循环"), m_grpClockFile);
-            f->addRow(tr("循环:"), m_chkLoopOnEnd);
+            // 手动编辑路径框: 回车/失焦同样触发跟随加载 (editingFinished)
+            connect(m_editMediaFile, &QLineEdit::editingFinished,
+                    this, &ArtNetRecorderMainWindow::syncMediaFileToPlayer);
         }
         v->addWidget(m_grpClockFile);
 
-        // 按钮
+        // 按钮 (统一入口: 启动时间码 = 开始录制, 停止时间码 = 停止录制)
         auto *btnRow = new QHBoxLayout();
-        auto *btnStartClk = new QPushButton(tr("▶ 启动时钟"));
-        btnStartClk->setProperty("action", "start");
-        auto *btnStopClk  = new QPushButton(tr("■ 停止时钟"));
-        btnStopClk->setProperty("action", "stop");
-        btnRow->addWidget(btnStartClk);
-        btnRow->addWidget(btnStopClk);
+        m_btnClkStart = new QPushButton(tr("▶ 启动时间码/录制"));
+        m_btnClkStart->setProperty("action", "start");
+        m_btnClkStop  = new QPushButton(tr("■ 停止时间码/录制"));
+        m_btnClkStop->setProperty("action", "stop");
+        btnRow->addWidget(m_btnClkStart);
+        btnRow->addWidget(m_btnClkStop);
         btnRow->addStretch();
         v->addLayout(btnRow);
+
+        // 录制状态回显 (与仪表盘共用引擎状态)
+        m_lblClockRecInfo = new QLabel(tr("⏹ 未录制"));
+        m_lblClockRecInfo->setWordWrap(true);
+        v->addWidget(m_lblClockRecInfo);
         v->addStretch();   // 多余空间留在底部, 配置项紧贴顶部
 
-        // 按钮动作 — 直接复用 m_clock 成员 (和仪表盘页面共享)
-        connect(btnStartClk, &QPushButton::clicked, this, &ArtNetRecorderMainWindow::onStartClicked);
-        connect(btnStopClk,  &QPushButton::clicked, this, &ArtNetRecorderMainWindow::onStopClicked);
+        // 按钮动作 — 直接驱动 RecorderEngine (与仪表盘"开始/停止录制"同一动作)
+        connect(m_btnClkStart, &QPushButton::clicked, this, &ArtNetRecorderMainWindow::onStartClicked);
+        connect(m_btnClkStop,  &QPushButton::clicked, this, &ArtNetRecorderMainWindow::onStopClicked);
 
-        // 切换时间码源 → 只显示该源的配置
+        // 切换时间码源 → 只显示该源的配置; 切到音视频源且路径框已有文件 → 播放器一同加载
         connect(m_cmbClockType, QOverload<int>::of(&QComboBox::currentIndexChanged),
-                this, [this](int){ updateClockConfigRows(); });
+                this, [this](int){ updateClockConfigRows(); syncMediaFileToPlayer(); });
         updateClockConfigRows();
 
-        // 左列: 配置卡片 (跨两行); 右列: 实时时码 + 媒体播放器
-        root->addWidget(createCard(tr("时间码源配置"), body), 0, 0, 2, 1);
+        // 列3 第1行: 时间码源配置卡 (实时时间码显示卡右侧)
+        root->addWidget(createCard(tr("时间码源配置"), body), 0, 2);
     }
 
-    // === 实时时钟状态 (右侧大卡片) ===
+    // === 实时时间码显示 (大数字卡, 恢复): SMPTE/时间戳/帧序号/帧率 + 源类型/状态 badge ===
+    // 数据源: 手动时钟 onClockTick / 引擎 clockTick 节拍; 只做显示不参与逻辑
     {
         auto *body = new QWidget();
         auto *v = new QVBoxLayout(body);
@@ -1648,30 +2077,28 @@ QWidget *ArtNetRecorderMainWindow::buildPageSyncClock() {
         form->setSpacing(12);
         form->setLabelAlignment(Qt::AlignRight);
 
-        // 大数字面板
-        auto *bigRow = new QHBoxLayout();
-        auto *tsBig = createValNumber(tr("--"));
-        m_lblClockBigTs = tsBig;
-        auto *tsUnit = createValLabel(tr("us  (微秒)"));
-        bigRow->addWidget(tsBig);
-        bigRow->addWidget(tsUnit, 0, Qt::AlignBottom);
-        bigRow->addStretch();
-        form->addRow(createValLabel(tr("当前时间戳:")), [&]{ auto *w=new QWidget(); w->setLayout(bigRow); return w; }());
-
-        auto *frameBigRow = new QHBoxLayout();
-        auto *frameBig = createValNumber(tr("--"));
-        m_lblClockBigFrame = frameBig;
-        frameBigRow->addWidget(frameBig);
-        frameBigRow->addWidget(createValLabel(tr("帧序号")), 0, Qt::AlignBottom);
-        frameBigRow->addStretch();
-        form->addRow(createValLabel(tr("当前帧序号:")), [&]{ auto *w=new QWidget(); w->setLayout(frameBigRow); return w; }());
-
         auto *tcRow = new QHBoxLayout();
         auto *tcBig = createValNumber(tr("--:--:--:--"), 18);
         m_lblClockBigTc = tcBig;
         tcRow->addWidget(tcBig);
         tcRow->addStretch();
         form->addRow(createValLabel(tr("SMPTE 时间码:")), [&]{ auto *w=new QWidget(); w->setLayout(tcRow); return w; }());
+
+        auto *tsRow = new QHBoxLayout();
+        auto *tsBig = createValNumber(tr("--"));
+        m_lblClockBigTs = tsBig;
+        tsRow->addWidget(tsBig);
+        tsRow->addWidget(createValLabel(tr("us  (微秒)")), 0, Qt::AlignBottom);
+        tsRow->addStretch();
+        form->addRow(createValLabel(tr("当前时间戳:")), [&]{ auto *w=new QWidget(); w->setLayout(tsRow); return w; }());
+
+        auto *frameRow = new QHBoxLayout();
+        auto *frameBig = createValNumber(tr("--"));
+        m_lblClockBigFrame = frameBig;
+        frameRow->addWidget(frameBig);
+        frameRow->addWidget(createValLabel(tr("帧序号")), 0, Qt::AlignBottom);
+        frameRow->addStretch();
+        form->addRow(createValLabel(tr("当前帧序号:")), [&]{ auto *w=new QWidget(); w->setLayout(frameRow); return w; }());
 
         auto *fpsRow = new QHBoxLayout();
         auto *fpsBig = createValNumber(tr("--"));
@@ -1681,109 +2108,127 @@ QWidget *ArtNetRecorderMainWindow::buildPageSyncClock() {
         fpsRow->addStretch();
         form->addRow(createValLabel(tr("帧率:")), [&]{ auto *w=new QWidget(); w->setLayout(fpsRow); return w; }());
 
-        auto *frameCountRow = new QHBoxLayout();
-        auto *frameCountBig = createValNumber(tr("--"));
-        m_lblClockBigFrameCount = frameCountBig;
-        frameCountRow->addWidget(frameCountBig);
-        frameCountRow->addWidget(createValLabel(tr("帧")), 0, Qt::AlignBottom);
-        frameCountRow->addSpacing(18);
-        auto *totalFramesBig = createValNumber(tr("--"));
-        m_lblClockBigTotalFrames = totalFramesBig;
-        frameCountRow->addWidget(totalFramesBig);
-        frameCountRow->addWidget(createValLabel(tr("帧 (总)")), 0, Qt::AlignBottom);
-        frameCountRow->addStretch();
-        form->addRow(createValLabel(tr("当前帧数 / 总帧数:")),
-                     [&]{ auto *w=new QWidget(); w->setLayout(frameCountRow); return w; }());
+        // 时间码源类型名 + 录制状态 badge
+        auto *badgeRow = new QHBoxLayout();
+        m_lblClockBigType = new QLabel(tr("--"));
+        m_lblClockBigType->setProperty("role", "badge");
+        m_lblClockBigType->setProperty("badge", "idle");
+        m_lblClockBigState = new QLabel(tr("IDLE"));
+        m_lblClockBigState->setProperty("role", "badge");
+        m_lblClockBigState->setProperty("badge", "idle");
+        badgeRow->addWidget(m_lblClockBigType);
+        badgeRow->addWidget(m_lblClockBigState);
+        badgeRow->addStretch();
+        form->addRow(createValLabel(tr("时间码源 / 状态:")), [&]{ auto *w=new QWidget(); w->setLayout(badgeRow); return w; }());
 
         v->addLayout(form);
         v->addStretch();
 
+        // 列2 第1行: 实时时间码显示卡 (录制引擎卡右侧, 纯显示)
         root->addWidget(createCard(tr("实时时间码显示"), body), 0, 1);
     }
 
-    // === 媒体播放器 (音频波形 / 视频画面) — 仅音频/视频时间码源显示 ===
+    // === 媒体播放器 (音频波形 / 视频画面) ===
+    // 音视频源: 联动录制 — 播放器 ▶/■ 即录制启停, 主时钟文件 = "时间码源配置"卡"媒体文件",
+    //   时间码由播放器位置同步给出 (PlayerSyncClock); 页内启停按钮隐藏;
+    // 其他源 (内置定时器/MIDI): 播放器完全独立, 自由打开/播放任何文件预览
     {
         m_mediaPlayer = new MediaPlayerPanel();
         m_mediaPlayer->setMinimumHeight(320);
+        m_mediaPlayer->setMinimumWidth(480);   // 播放器列保证 16:9 画面可用宽度
         m_grpMediaPlayer = createCard(tr("媒体播放器 — 视频画面"), m_mediaPlayer);
 
-        // 音频波形独立卡片: 放在"实时时间码显示"右侧
+        // 播放器 ▶ = 启动录制 (仅音视频源; 已在录制中则表现为暂停/恢复预览, 不重复启动)。
+        // 延后一拍执行: playClicked 发出后播放器自身还会 toggle 一次播放/暂停,
+        // 若在槽内立即起播会被 toggle 反向暂停
+        connect(m_mediaPlayer, &MediaPlayerPanel::playClicked, this, [this]{
+            const auto t = SyncClockType(m_cmbClockType->currentData().toInt());
+            if (t != SyncClockType::VideoFile && t != SyncClockType::AudioFile) return;
+            QTimer::singleShot(0, this, [this]{
+                const auto t2 = SyncClockType(m_cmbClockType->currentData().toInt());
+                if (t2 != SyncClockType::VideoFile && t2 != SyncClockType::AudioFile) return;
+                if (!m_engine) onRecordStartClicked();
+            });
+        });
+        // 播放器 ■ = 停止录制 (仅音视频源; 面板随后自行 stop + 归位。
+        // 其他源播放器独立, ■ 不影响录制)
+        connect(m_mediaPlayer, &MediaPlayerPanel::stopClicked, this, [this]{
+            const auto t = SyncClockType(m_cmbClockType->currentData().toInt());
+            if (t != SyncClockType::VideoFile && t != SyncClockType::AudioFile) return;
+            if (m_engine) onRecordStopClicked();
+        });
+        // 音视频源: 主时钟文件播完 → 自动停止录制 (无循环)
+        connect(m_mediaPlayer, &MediaPlayerPanel::mediaEnded, this, [this]{
+            const auto t = SyncClockType(m_cmbClockType->currentData().toInt());
+            if (t != SyncClockType::VideoFile && t != SyncClockType::AudioFile) return;
+            if (m_engine) onRecordStopClicked();
+        });
+
+        // 音频波形独立卡片: 列3 第3行 (播放器下方)
         QWidget *waveCard = createCard(tr("音频波形"), m_mediaPlayer->waveformView());
-        root->addWidget(waveCard, 0, 2);
+        root->addWidget(waveCard, 2, 2);
 
-        // 播放器放在右列下方 (左列时间码配置纵向跨满)
-        root->addWidget(m_grpMediaPlayer, 1, 1, 1, 2);
-        root->setRowStretch(0, 0);
-        root->setRowStretch(1, 1);
+        // 播放器: 列3 第2行 (时间码源配置卡下方, 波形卡上方)
+        root->addWidget(m_grpMediaPlayer, 1, 2);
 
-        // 播放器播放时: 实时把播放位置换算为时间戳/帧序号/SMPTE/帧率
-        {
-            const auto toSmpte = [](qint64 ms, int fps) {
-                const qint64 totalFrames = ms * fps / 1000;
-                const int ff = int(totalFrames % fps);
-                const qint64 secs = totalFrames / fps;
-                return QString("%1:%2:%3:%4")
-                    .arg(secs / 3600, 2, 10, QChar('0'))
-                    .arg((secs / 60) % 60, 2, 10, QChar('0'))
-                    .arg(secs % 60, 2, 10, QChar('0'))
-                    .arg(ff, 2, 10, QChar('0'));
-            };
-            auto applyPlayerPosition = [this, toSmpte](qint64 ms) {
-                if (!m_mediaPlayer || !m_lblClockBigTs || !m_lblClockBigFrame || !m_lblClockBigTc)
-                    return;
-                const int fps = qMax(1, m_mediaPlayer->frameRate());
-                const qint64 curFrames = ms * fps / 1000;
-                m_lblClockBigTs->setText(QString::number(ms * 1000));
-                m_lblClockBigFrame->setText(QString::number(curFrames));
-                m_lblClockBigTc->setText(toSmpte(ms, fps));
-                if (m_lblClockBigFrameCount)
-                    m_lblClockBigFrameCount->setText(QString::number(curFrames));
-                if (m_lblClockBigTotalFrames) {
-                    const qint64 durMs = m_mediaPlayer->durationMs();
-                    m_lblClockBigTotalFrames->setText(
-                        durMs > 0 ? QString::number(durMs * fps / 1000) : QString("--"));
-                }
-            };
-
-            connect(m_mediaPlayer, &MediaPlayerPanel::positionChanged, this, applyPlayerPosition);
-            connect(m_mediaPlayer, &MediaPlayerPanel::mediaInfoChanged, this,
-                    [this, applyPlayerPosition](int fps, bool){
-                        if (m_lblClockBigFps) m_lblClockBigFps->setText(QString::number(fps));
-                        if (m_mediaPlayer) applyPlayerPosition(m_mediaPlayer->positionMs());
-                    });
-        }
-
-        // 播放器内打开文件时, 同步到"媒体文件"配置项
+        // 播放器内打开文件时: 自动探测文件实际帧率并同步给播放器 (媒体文件唯一入口);
+        // 音频无帧率概念, 与录制节拍默认一致按 30fps 显示
         connect(m_mediaPlayer, &MediaPlayerPanel::fileOpened, this, [this](const QString &path){
-            if (m_editMediaFile) m_editMediaFile->setText(path);
-            if (m_spinFileFps && m_mediaPlayer)
-                m_mediaPlayer->setTimecodeFrameRate(m_spinFileFps->value());
+            int fps = probeMediaFile(path).fps;
+            if (fps <= 0 && QStringList{"wav", "mp3", "flac", "aac", "m4a", "ogg"}
+                                .contains(QFileInfo(path).suffix().toLower()))
+                fps = 30;
+            if (fps > 0 && m_mediaPlayer)
+                m_mediaPlayer->setTimecodeFrameRate(fps);
         });
     }
 
-    // 自动化测试钩子: ARTNET_UI_MEDIA_FILE=/path/to/media.wav 预载媒体并切到音频时间码源
+    // 自动化测试钩子: ARTNET_UI_MEDIA_FILE=/path/to/media.wav 预填时间码源媒体文件并切到对应源
     const QString mediaEnv = qEnvironmentVariable("ARTNET_UI_MEDIA_FILE");
-    if (!mediaEnv.isEmpty() && m_mediaPlayer && m_editMediaFile) {
-        m_editMediaFile->setText(mediaEnv);
+    if (!mediaEnv.isEmpty() && m_editMediaFile) {
         const QString suffix = QFileInfo(mediaEnv).suffix().toLower();
         const bool isVideoExt = QStringList{"mp4", "mov", "mkv", "avi", "webm", "m4v"}.contains(suffix);
         const int idx = m_cmbClockType->findData(
             int(isVideoExt ? SyncClockType::VideoFile : SyncClockType::AudioFile));
         if (idx >= 0) m_cmbClockType->setCurrentIndex(idx);
-        m_mediaPlayer->openFile(mediaEnv);
-
-        // 测试钩子: ARTNET_UI_MEDIA_AUTOPLAY=1 自动开始播放
-        if (qEnvironmentVariableIsSet("ARTNET_UI_MEDIA_AUTOPLAY")) {
-            QTimer::singleShot(800, this, [this]{ if (m_mediaPlayer) m_mediaPlayer->play(); });
-        }
+        m_editMediaFile->setText(mediaEnv);
+        syncMediaFileToPlayer();   // 预填后播放器一同加载
     }
+}
 
-    root->setColumnStretch(0, 1);
-    root->setColumnStretch(1, 1);
-    root->setColumnStretch(2, 1);
-    root->setRowStretch(0, 0);
-    root->setRowStretch(1, 1);
-    return page;
+// ============================================================
+// 单向同步: 时间码源"媒体文件"路径确定 (浏览选中 / 编辑回车失焦 / 启动恢复配置 /
+// 切换到音视频源 / 测试钩子预填) → 播放器加载同一文件。
+// 仅当前源类型为音频/视频时生效; 文件不存在或扩展名与当前类型不符 → 不加载, logWarn。
+// openFile 等价播放器"打开"流程: 停止当前播放但不自动播放, 探测帧率 (fileOpened 桥接)、
+// 更新进度条/波形。播放器自身"打开"不回写本页路径框 (单向, 无连接)。
+// 与录制启动时"以 m_editMediaFile 为准不同则重载播放器"的既有逻辑互不冲突
+// (那条处理启动录制时刻的兜底, 本函数处理选择文件时刻的即时跟随)。
+// ============================================================
+void ArtNetRecorderMainWindow::syncMediaFileToPlayer() {
+    if (!m_mediaPlayer || !m_editMediaFile || !m_cmbClockType) return;
+    const auto type = SyncClockType(m_cmbClockType->currentData().toInt());
+    if (type != SyncClockType::AudioFile && type != SyncClockType::VideoFile) return;
+    const QString path = m_editMediaFile->text().trimmed();
+    if (path.isEmpty()) return;
+    if (m_mediaPlayer->filePath() == path) return;   // 已加载同一文件, 不重复开
+    if (!QFileInfo::exists(path)) {
+        logWarn(tr("媒体文件不存在, 播放器未加载: %1").arg(path));
+        return;
+    }
+    // 扩展名与当前源类型匹配校验 (与"浏览"过滤同一套列表)
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    const QStringList audioExt{"wav", "mp3", "flac", "aac", "m4a", "ogg"};
+    const QStringList videoExt{"mp4", "mov", "mkv", "avi", "webm", "m4v"};
+    const bool okExt = (type == SyncClockType::AudioFile) ? audioExt.contains(suffix)
+                                                          : videoExt.contains(suffix);
+    if (!okExt) {
+        logWarn(tr("文件扩展名 .%1 与当前时间码源类型 (%2) 不符, 播放器未加载: %3")
+                    .arg(suffix.toUpper(),
+                         type == SyncClockType::AudioFile ? tr("音频") : tr("视频"), path));
+        return;
+    }
+    m_mediaPlayer->openFile(path);
 }
 
 // ============================================================
@@ -1793,176 +2238,21 @@ void ArtNetRecorderMainWindow::updateClockConfigRows() {
     if (!m_cmbClockType) return;
     const auto type = SyncClockType(m_cmbClockType->currentData().toInt());
 
-    const bool isTimer  = (type == SyncClockType::InternalTimer);
-    const bool isArtNet = (type == SyncClockType::ArtNetTimeCode);
-    const bool isMidi   = (type == SyncClockType::MidiMTC);
-    const bool isFile   = (type == SyncClockType::TimecodeFile
-                           || type == SyncClockType::VideoFile
-                           || type == SyncClockType::AudioFile);
-    const bool isMedia  = (type == SyncClockType::AudioFile
-                           || type == SyncClockType::VideoFile);
+    const bool isTimer = (type == SyncClockType::InternalTimer);
+    const bool isMidi  = (type == SyncClockType::MidiMTC);
+    // 音视频源: 页内仅"媒体文件"一行 (联动录制的主时钟文件), 帧率由 FFmpeg 探测,
+    // 启停走播放器 ▶/■ 键 (页内启停按钮隐藏)
+    const bool isMedia = (type == SyncClockType::VideoFile
+                          || type == SyncClockType::AudioFile);
 
     if (m_grpClockTimer)  m_grpClockTimer->setVisible(isTimer);
-    if (m_grpClockArtNet) m_grpClockArtNet->setVisible(isArtNet);
     if (m_grpClockMidi)   m_grpClockMidi->setVisible(isMidi);
-    if (m_grpClockFile)   m_grpClockFile->setVisible(isFile);
+    if (m_grpClockFile)   m_grpClockFile->setVisible(isMedia);
     if (m_grpMediaPlayer) m_grpMediaPlayer->setVisible(true);   // 播放器常显, 便于随时试听/看波形
-    // "文件首行包含 FPS 头" 只对时间码文件有意义
-    if (m_chkFileRateHeader) m_chkFileRateHeader->setEnabled(type == SyncClockType::TimecodeFile);
-
-    // 切到音视频源: 若已配置文件则直接载入播放器
-    if (isMedia && m_mediaPlayer) {
-        const QString path = m_editMediaFile ? m_editMediaFile->text().trimmed() : QString();
-        if (!path.isEmpty() && m_mediaPlayer->filePath() != path)
-            m_mediaPlayer->openFile(path);
-        if (m_spinFileFps)
-            m_mediaPlayer->setTimecodeFrameRate(m_spinFileFps->value());
-    }
-
-    // 切到 MIDI 源时刷新一次本机设备列表
-    if (isMidi && m_cmbMidiDevice) {
-        if (m_cmbMidiDevice->count() == 0) refreshMidiDevices();
-        if (m_cmbMidiOut && m_cmbMidiOut->count() == 0) refreshMidiOutDevices();
-    }
-}
-
-// ============================================================
-// 刷新本地 MIDI 输入设备列表
-// ============================================================
-void ArtNetRecorderMainWindow::refreshMidiDevices() {
-    if (!m_cmbMidiDevice) return;
-
-    const QString keep = m_cmbMidiDevice->currentData().toString();
-    m_cmbMidiDevice->clear();
-    m_cmbMidiDevice->addItem(tr("（自动选择第一个可用设备）"), QString());
-
-    const QStringList devices = enumerateMidiInputDevices();
-    for (const QString &name : devices)
-        m_cmbMidiDevice->addItem(name, name);
-
-    if (devices.isEmpty()) {
-        m_cmbMidiDevice->addItem(tr("（未检测到本地 MIDI 输入设备）"), QString());
-        logWarn(tr("未检测到本地 MIDI 输入设备"));
-    } else {
-        logInfo(tr("检测到 %1 个 MIDI 输入设备: %2")
-                    .arg(devices.size()).arg(devices.join(", ")));
-    }
-
-    const int idx = m_cmbMidiDevice->findData(keep);
-    m_cmbMidiDevice->setCurrentIndex(idx > 0 ? idx : 0);
-}
-
-// ============================================================
-// 刷新本地 MIDI 输出设备列表 (MTC 模拟发送用)
-// ============================================================
-void ArtNetRecorderMainWindow::refreshMidiOutDevices() {
-    if (!m_cmbMidiOut) return;
-
-    const QString keep = m_cmbMidiOut->currentText();
-    m_cmbMidiOut->clear();
-    const QStringList devices = enumerateMidiOutputDevices();
-    for (const QString &name : devices) m_cmbMidiOut->addItem(name);
-    if (devices.isEmpty()) m_cmbMidiOut->addItem(tr("（未检测到 MIDI 输出设备）"));
-
-    const int idx = m_cmbMidiOut->findText(keep);
-    if (idx > 0) m_cmbMidiOut->setCurrentIndex(idx);
-    logInfo(tr("检测到 %1 个 MIDI 输出设备").arg(devices.size()));
-}
-
-// ============================================================
-// 开/关 MTC quarter-frame 模拟发送 (30fps × 2 QF/帧 ≈ 16ms 一个)
-// ============================================================
-void ArtNetRecorderMainWindow::toggleMtcSimulation() {
-#ifdef Q_OS_WIN
-    if (m_midiOutHandle) {
-        if (m_mtcTimer) m_mtcTimer->stop();
-        auto h = reinterpret_cast<HMIDIOUT>(m_midiOutHandle);
-        midiOutReset(h);
-        midiOutClose(h);
-        m_midiOutHandle = nullptr;
-        m_btnMtcSend->setText(tr("▶ 开始模拟发送"));
-        m_btnMtcSend->setProperty("action", "start");
-        m_btnMtcSend->style()->unpolish(m_btnMtcSend);
-        m_btnMtcSend->style()->polish(m_btnMtcSend);
-        logInfo(tr("MTC 模拟发送已停止"));
-        return;
-    }
-
-    const QStringList outs = enumerateMidiOutputDevices();
-    if (outs.isEmpty()) { logError(tr("未检测到 MIDI 输出设备, 无法模拟发送")); return; }
-    const int devIdx = m_cmbMidiOut->currentIndex();
-    if (devIdx < 0 || devIdx >= outs.size()) { logError(tr("请先选择 MIDI 输出端口")); return; }
-
-    HMIDIOUT h = nullptr;
-    if (midiOutOpen(&h, UINT(devIdx), 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
-        logError(tr("midiOutOpen 失败 (端口 %1)").arg(outs.at(devIdx)));
-        return;
-    }
-    m_midiOutHandle = h;
-    m_mtcHour  = m_spinMtcH->value();
-    m_mtcMin   = m_spinMtcM->value();
-    m_mtcSec   = m_spinMtcS->value();
-    m_mtcFrame = m_spinMtcF->value();
-    m_mtcQfIndex = 0;
-
-    if (!m_mtcTimer) {
-        m_mtcTimer = new QTimer(this);
-        m_mtcTimer->setTimerType(Qt::PreciseTimer);
-        connect(m_mtcTimer, &QTimer::timeout, this, &ArtNetRecorderMainWindow::onMtcSimTick);
-    }
-    m_mtcTimer->start(16);
-    m_btnMtcSend->setText(tr("■ 停止模拟发送"));
-    m_btnMtcSend->setProperty("action", "stop");
-    m_btnMtcSend->style()->unpolish(m_btnMtcSend);
-    m_btnMtcSend->style()->polish(m_btnMtcSend);
-    logInfo(tr("MTC 模拟发送已开始 → %1, 起始 %2:%3:%4:%5")
-                .arg(outs.at(devIdx)).arg(m_mtcHour, 2, 10, QChar('0'))
-                .arg(m_mtcMin, 2, 10, QChar('0')).arg(m_mtcSec, 2, 10, QChar('0'))
-                .arg(m_mtcFrame, 2, 10, QChar('0')));
-#else
-    logError(tr("当前平台未实现 MTC 模拟发送"));
-#endif
-}
-
-// ============================================================
-// 每个 tick 发一个 MTC quarter-frame, 8 个为一周期 (时间码前进 2 帧)
-// ============================================================
-void ArtNetRecorderMainWindow::onMtcSimTick() {
-#ifdef Q_OS_WIN
-    if (!m_midiOutHandle) return;
-    auto h = reinterpret_cast<HMIDIOUT>(m_midiOutHandle);
-
-    quint8 value = 0;
-    switch (m_mtcQfIndex) {
-        case 0: value = quint8(m_mtcFrame & 0x0F); break;
-        case 1: value = quint8((m_mtcFrame >> 4) & 0x01); break;
-        case 2: value = quint8(m_mtcSec % 10); break;
-        case 3: value = quint8(m_mtcSec / 10); break;
-        case 4: value = quint8(m_mtcMin % 10); break;
-        case 5: value = quint8(m_mtcMin / 10); break;
-        case 6: value = quint8(m_mtcHour % 10); break;
-        case 7: value = quint8((m_mtcHour / 10) | 0x02); break; // 0x02 = 30fps 码率
-        default: break;
-    }
-    const quint8 qfByte = quint8((m_mtcQfIndex << 4) | (value & 0x0F));
-    const DWORD msg = 0xF1 | (DWORD(qfByte) << 8);
-    midiOutShortMsg(h, msg);
-
-    m_mtcQfIndex = quint8((m_mtcQfIndex + 1) & 0x07);
-    if (m_mtcQfIndex == 0) {           // 一个周期结束 → 时间码前进 2 帧
-        m_mtcFrame += 2;
-        if (m_mtcFrame >= 30) {
-            m_mtcFrame -= 30;
-            if (++m_mtcSec >= 60) {
-                m_mtcSec = 0;
-                if (++m_mtcMin >= 60) {
-                    m_mtcMin = 0;
-                    if (++m_mtcHour >= 24) m_mtcHour = 0;
-                }
-            }
-        }
-    }
-#endif
+    // 音视频源: 启停入口 = 播放器 ▶/■ 键, 隐藏页内时间码启停按钮;
+    // 其他源 (内置定时器/MIDI): 显示页内启停按钮, 播放器独立预览
+    if (m_btnClkStart) m_btnClkStart->setVisible(!isMedia);
+    if (m_btnClkStop)  m_btnClkStop->setVisible(!isMedia);
 }
 
 // ============================================================
@@ -4842,6 +5132,672 @@ QWidget *ArtNetRecorderMainWindow::buildPageArtToDmx() {
 }
 
 // ============================================================
+// 页面: sACN (E1.31) → DMX512 转换测试
+//   接收 ANSI E1.31 sACN 数据包 (UDP 5568, 组播 239.255.<net>.<uni>, 亦收单播/广播),
+//   按 8 路输出的域段映射转成 DMX512 串口帧发出. 结构与 Art-Net→DMX 页同构.
+// ============================================================
+// E1.31 收包解析: 校验 ACN 包头, 取出 Universe 与 512 通道.
+// 包头: [4..15] "ASC-E1.17\0\0\0" 标识, [18..21] Root Vector=0x04, [40..43] Framing
+// Vector=0x02, [108] Priority, [113] Sequence, [115..116] Universe (大端), [119] DMP
+// Vector=0x02. 兼容两种 DMP 布局:
+//   标准 E1.31: [120]=0xA1 地址类型, [126..127] propertyCount (起始码+槽数 512/513),
+//               [128] 起始码 0x00, 通道自 [129] 起 (长度 propertyCount-1);
+//   简化布局 (与本机 sACN 测试页 buildE131Packet/SacnSourceImpl 一致, 自环互操作):
+//               [120] 起始码 0x00, 通道自 [121] 起.
+static bool decodeSacnDdp(const QByteArray &pkt, quint16 *universe, QByteArray *dmx, quint8 *seqOut) {
+    if (pkt.size() < 126) return false;
+    const auto *d = reinterpret_cast<const uchar*>(pkt.constData());
+    if (std::memcmp(d + 4, "ASC-E1.17", 9) != 0) return false;              // ACN Packet Identifier
+    if (d[21] != 0x04 || d[43] != 0x02 || d[119] != 0x02) return false;      // Root/Framing/DMP Vector
+    int offset = 0, len = 0;
+    if (d[120] == 0xA1) {
+        // 标准 E1.31 DMP 层
+        if (pkt.size() < 130 || d[128] != 0x00) return false;                // 仅处理 DMX 起始码 0x00
+        const int count = (d[126] << 8) | d[127];                            // propertyCount (大端)
+        offset = 129; len = qBound(0, count - 1, 512);
+    } else if (d[120] == 0x00) {
+        // 简化布局: 起始码紧跟通道数据, DMP 长度字段含起始码
+        const int dmpLen = ((d[117] & 0x0F) << 8) | d[118];
+        offset = 121; len = qBound(0, dmpLen - 1, 512);
+    } else {
+        return false;
+    }
+    len = qMin(len, pkt.size() - offset);
+    QByteArray ch = pkt.mid(offset, qMax(0, len));
+    if (ch.size() < 512) ch.append(QByteArray(512 - ch.size(), 0));
+    *universe = quint16((d[115] << 8) | d[116]);
+    *dmx = ch;
+    if (seqOut) *seqOut = d[113];
+    return true;
+}
+
+void ArtNetRecorderMainWindow::refreshSacnToDmxPorts() {
+    // 一次枚举, 刷新全部 8 行的串口下拉, 尽量保留各行已选项
+    QStringList keeps;
+    for (int i = 0; i < kSacnToDmxOuts; ++i)
+        keeps << (m_sbrOuts[i].cmbPort ? m_sbrOuts[i].cmbPort->currentData().toString()
+                                       : QString());
+    const auto ports = QSerialPortInfo::availablePorts();
+    for (int i = 0; i < kSacnToDmxOuts; ++i) {
+        QComboBox *cmb = m_sbrOuts[i].cmbPort;
+        if (!cmb) continue;
+        cmb->clear();
+        for (const QSerialPortInfo &pi : ports) {
+            cmb->addItem(pi.portName() + (pi.description().isEmpty()
+                                              ? QString()
+                                              : "  (" + pi.description() + ")"),
+                         pi.portName());
+        }
+        if (cmb->count() == 0)
+            cmb->addItem(tr("(无可用串口)"), QString());
+        const int idx = cmb->findData(keeps.at(i));
+        if (idx >= 0) cmb->setCurrentIndex(idx);
+    }
+}
+
+void ArtNetRecorderMainWindow::startSacnToDmx() {
+    stopSacnToDmx();
+    if (!m_sbrListenPort) return;
+
+    // 多线程绝对时刻同步发送组 (同 Art→DMX 页): 每个"启用且选了串口"的行对应一个 worker
+    // 线程, 全部端口在同一绝对时刻 (QPC) 齐发 BREAK; 单口打开失败只记日志, 不影响其余行
+    QStringList syncNames;
+    QStringList usedPorts;   // 一个串口只能被一个 worker 独占, 多行选同一口会"拒绝访问"
+    for (int i = 0; i < kSacnToDmxOuts; ++i) {
+        SacnToDmxOutput &row = m_sbrOuts[i];
+        row.slot = -1;
+        const QString portName = (row.chkEnabled && row.chkEnabled->isChecked() && row.cmbPort)
+                                     ? row.cmbPort->currentData().toString() : QString();
+        if (row.chkEnabled && row.chkEnabled->isChecked() && portName.isEmpty())
+            appendLog(tr("sACN→DMX: 输出 %1 已启用但未选择串口").arg(i + 1), "warn");
+        if (!portName.isEmpty() && usedPorts.contains(portName)) {
+            appendLog(tr("sACN→DMX: 输出 %1 与其他行重复使用串口 %2, 已跳过该行 "
+                         "(一个串口只能接一路 DMX 线, 请为多行选择不同串口)")
+                          .arg(i + 1).arg(portName), "warn");
+            syncNames << QString();
+            continue;
+        }
+        if (!portName.isEmpty())
+            usedPorts << portName;
+        syncNames << portName;
+    }
+    // 串口输出格式: 下拉 0=自动检测 USB 芯片, 1..3 = breakMode 0..2 (同 NPU→DMX 页)
+    int sbrBm = m_sbrBreakMode ? m_sbrBreakMode->currentIndex() - 1 : 0;
+    if (sbrBm < 0) {
+        static const char *kBmNames[3] = { "串口 Break", "波特率模拟", "不发送 Break" };
+        int first = -1;
+        for (int i = 0; i < kSacnToDmxOuts; ++i) {
+            SacnToDmxOutput &row = m_sbrOuts[i];
+            if (!row.chkEnabled || !row.chkEnabled->isChecked() || !row.cmbPort) continue;
+            const QString pn = row.cmbPort->currentData().toString();
+            if (pn.isEmpty()) continue;
+            int sug = 1;
+            const QString chip = Dmx512Sender::detectUsbChip(pn, &sug);
+            appendLog(tr("sACN→DMX: 芯片检测 %1 = %2 → %3").arg(pn, chip, kBmNames[sug]), "info");
+            if (first < 0) first = sug;
+            else if (sug != first)
+                appendLog(tr("sACN→DMX: 各串口芯片建议不一致, 统一采用 %1 (%2)")
+                              .arg(kBmNames[first], pn), "warn");
+        }
+        sbrBm = first < 0 ? 0 : first;
+    }
+    // 黑匣子取证: 记录启动瞬间实际会打开哪些行/端口 (只有勾选"启用"的行才出现在这里)
+    {
+        QString s;
+        for (int i = 0; i < kSacnToDmxOuts; ++i) {
+            if (!syncNames[i].isEmpty())
+                s += QString("行%1=%2 域%3×%4; ").arg(i + 1).arg(syncNames[i])
+                         .arg(m_sbrOuts[i].spinStart->value()).arg(m_sbrOuts[i].spinSpan->value());
+        }
+        LOG_INFO(QString("[sACN桥接启动 黑匣子] Break方式=%1 将打开: %2")
+                     .arg(sbrBm).arg(s.isEmpty() ? tr("(无启用行)") : s.trimmed()));
+    }
+    const QStringList syncFailed = m_sbrGroup.start(syncNames, 250000, sbrBm);
+    int opened = 0;
+    QStringList openedDesc;
+    for (int i = 0; i < kSacnToDmxOuts; ++i) {
+        if (syncNames[i].isEmpty() || syncFailed.contains(syncNames[i])) {
+            if (!syncNames[i].isEmpty() && syncFailed.contains(syncNames[i]))
+                appendLog(tr("sACN→DMX: 打开串口 %1 失败 (输出 %2) — 端口被占用: "
+                             "检查 DMX512 测试页或其他桥接页是否正在用同一串口")
+                              .arg(syncNames[i]).arg(i + 1), "error");
+            continue;
+        }
+        m_sbrOuts[i].slot = i;
+        ++opened;
+        openedDesc << tr("输出%1 %2 域%3起×%4")
+                      .arg(i + 1).arg(syncNames[i])
+                      .arg(m_sbrOuts[i].spinStart->value()).arg(m_sbrOuts[i].spinSpan->value());
+    }
+    if (opened == 0) {
+        appendLog(tr("sACN→DMX: 没有成功打开的 DMX 输出串口, 请检查启用行与端口选择"), "error");
+        m_sbrGroup.stop();
+        return;
+    }
+
+    m_sbrSocket = new QUdpSocket(this);
+    const quint16 port = quint16(m_sbrListenPort->value());
+    QHostAddress bindAddr = QHostAddress::AnyIPv4;
+    QHostAddress joinGroup;   // 非空 = 监听 IP 填的是组播组地址
+    const QString ipText = m_sbrListenIp ? m_sbrListenIp->text().trimmed() : QString();
+    if (!ipText.isEmpty() && ipText != QLatin1String("0.0.0.0")) {
+        QHostAddress specific(ipText);
+        if (specific.isNull()) {
+            appendLog(tr("sACN→DMX: 监听 IP 无效: %1").arg(ipText), "error");
+            stopSacnToDmx();
+            return;
+        }
+        const quint8 firstOctet = quint8(specific.toIPv4Address() >> 24);
+        if (firstOctet >= 224 && firstOctet <= 239) {
+            joinGroup = specific;   // 组播组地址: 绑 Any + 加组, 只收发往该组的包
+        } else {
+            bindAddr = specific;    // 网卡单播 IP: 收往该地址的单播/广播包
+        }
+    }
+    if (!m_sbrSocket->bind(bindAddr, port,
+                           QUdpSocket::ShareAddress | QUdpSocket::ReuseAddressHint)) {
+        appendLog(tr("sACN→DMX: 绑定 UDP %1:%2 失败 (%3)")
+                      .arg(bindAddr.toString()).arg(port).arg(m_sbrSocket->errorString()),
+                  "error");
+        m_sbrSocket->deleteLater(); m_sbrSocket = nullptr;
+        stopSacnToDmx();
+        return;
+    }
+    // sACN 每个 Universe 一个组播组 239.255.(uni>>8).(uni&0xFF), 与 Art-Net 固定组不同:
+    // 监听 IP 指定组播组时只加该组; 否则按"启用行"的 Universe 段逐域加组 (bind 通收 +
+    // 解析后按域路由过滤), 一段都没启用时兜底加 Universe 1 组; 单播/广播到 5568 直接可收
+    {
+        QList<QHostAddress> groups;
+        if (!joinGroup.isNull()) {
+            groups << joinGroup;
+        } else {
+            for (int i = 0; i < kSacnToDmxOuts; ++i) {
+                const SacnToDmxOutput &row = m_sbrOuts[i];
+                if (!row.chkEnabled || !row.chkEnabled->isChecked() || !row.spinStart) continue;
+                const int start = row.spinStart->value();
+                const int span  = row.spinSpan ? row.spinSpan->value() : 1;
+                for (int u = start; u < start + span; ++u)
+                    if (u >= 0 && u <= 63999) groups << sacnMulticastAddress(quint16(u));
+            }
+            if (groups.isEmpty()) groups << sacnMulticastAddress(1);
+        }
+        // 绑定指定网卡 IP 时在该接口上加组 (同 Art 页逻辑)
+        QNetworkInterface iface;
+        if (bindAddr != QHostAddress::AnyIPv4) {
+            const QList<QNetworkInterface> ifaces = QNetworkInterface::allInterfaces();
+            for (const QNetworkInterface &ni : ifaces) {
+                const bool hit = std::any_of(ni.addressEntries().constBegin(),
+                                             ni.addressEntries().constEnd(),
+                                             [&bindAddr](const QNetworkAddressEntry &e) {
+                                                 return e.ip() == bindAddr;
+                                             });
+                if (hit) { iface = ni; break; }
+            }
+        }
+        int okCnt = 0;
+        for (const QHostAddress &g : groups) {
+            const bool joined = iface.isValid() ? m_sbrSocket->joinMulticastGroup(g, iface)
+                                                : m_sbrSocket->joinMulticastGroup(g);
+            if (joined) ++okCnt;
+        }
+        appendLog(okCnt > 0
+            ? tr("sACN→DMX: 已监听 %1:%2, 加入 %3/%4 个组播组 (单播/广播亦可收)")
+                  .arg(bindAddr.toString()).arg(port).arg(okCnt).arg(groups.size())
+            : tr("sACN→DMX: 已监听 %1:%2, 但组播组加入全部失败 (仅收单播/广播)")
+                  .arg(bindAddr.toString()).arg(port),
+            okCnt > 0 ? "info" : "warn");
+    }
+    connect(m_sbrSocket, &QUdpSocket::readyRead, this, [this]{ onSacnToDmxDatagram(); });
+
+    // 统一发送节拍: 与网络包到达解耦, 每 tick 批量非阻塞写全部脏端口,
+    // 使各路 BREAK 起始偏差控制在一帧写入耗时内, 而非串行 flush 的逐路累加
+    if (!m_sbrTickTimer) {
+        m_sbrTickTimer = new QTimer(this);
+        connect(m_sbrTickTimer, &QTimer::timeout, this, [this]{ tickSacnToDmxBatch(); });
+    }
+    m_sbrTickTimer->start(23);   // ~43Hz, 大于 DMX 帧时长 20.7ms 留余量
+
+    m_sbrRxCount = m_sbrDropCount = 0;
+    m_sbrLastLatencyUs = 0;
+    m_sbrLastUni = 0;
+    m_sbrLastDmx.clear();
+    m_sbrLoggedUnis.clear();
+    m_sbrDropUnis.clear();
+    for (int i = 0; i < kSacnToDmxOuts; ++i) {
+        m_sbrOuts[i].dirty = false;
+        m_sbrOuts[i].frame.clear();
+        m_sbrOuts[i].arrivedUs = 0;
+    }
+
+    m_btnSbrToggle->setText(tr("■ 停止转换"));
+    m_lblSbrState->setText(tr("<span style='color:#00e676'>转换中</span> "
+                              "<span style='color:#8fb3d9'>UDP %1 · %2 路串口输出</span>")
+                               .arg(port).arg(opened));
+    appendLog(tr("sACN→DMX: 已开始 UDP %1 → %2 路串口 (250000 8N2): %3")
+                  .arg(port).arg(opened).arg(openedDesc.join(", ")), "info");
+}
+
+void ArtNetRecorderMainWindow::stopSacnToDmx() {
+    if (m_sbrTickTimer) m_sbrTickTimer->stop();
+    m_sbrGroup.stop();
+    if (m_sbrSocket) {
+        m_sbrSocket->close();
+        m_sbrSocket->deleteLater();
+        m_sbrSocket = nullptr;
+    }
+    for (int i = 0; i < kSacnToDmxOuts; ++i) {
+        m_sbrOuts[i].slot = -1;
+        m_sbrOuts[i].dirty = false;
+        m_sbrOuts[i].frame.clear();
+    }
+    if (m_btnSbrToggle) m_btnSbrToggle->setText(tr("▶ 开始转换"));
+    if (m_lblSbrState)
+        m_lblSbrState->setText(tr("<span style='color:#8fb3d9'>未启动</span>"));
+}
+
+void ArtNetRecorderMainWindow::onSacnToDmxDatagram() {
+    if (!m_sbrSocket) return;
+
+    while (m_sbrSocket->hasPendingDatagrams()) {
+        const qint64 sz = m_sbrSocket->pendingDatagramSize();
+        if (sz <= 0) break;
+        QByteArray data;
+        data.resize(int(sz));
+        const qint64 recvUs = QDateTime::currentMSecsSinceEpoch() * 1000;
+        QHostAddress sender;
+        quint16 senderPort = 0;
+        if (m_sbrSocket->readDatagram(data.data(), data.size(), &sender, &senderPort) < 0) break;
+
+        // 「记录入包」开关: 每个 UDP 数据报都打印原始 HEX (含非 E1.31/畸形包),
+        // 限流 30 行/秒, 超出计数汇总, 避免 44 包/秒刷屏
+        if (m_sbrLogAllRx && m_sbrLogAllRx->isChecked()) {
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            if (nowMs - m_sbrRxLogWinMs >= 1000) {
+                if (m_sbrRxLogSuppressed > 0)
+                    LOG_INFO(QString("[sACN入包] 本秒另有限流抑制的 %1 个包未打印").arg(m_sbrRxLogSuppressed));
+                m_sbrRxLogWinMs = nowMs;
+                m_sbrRxLogThisSec = 0;
+                m_sbrRxLogSuppressed = 0;
+            }
+            if (m_sbrRxLogThisSec < 30) {
+                ++m_sbrRxLogThisSec;
+                const int hxLen = qMin<int>(data.size(), 20);
+                QString hex = QString(data.left(hxLen).toHex(' ')).toUpper();
+                if (data.size() > hxLen) hex += " ...";
+                const QString op = data.size() >= 117
+                    ? QString("uni=%1").arg(quint16((uchar(data.at(115)) << 8) | uchar(data.at(116))))
+                    : QString("短包");
+                LOG_INFO(QString("[sACN入包] %1B ← %2:%3 %4 | %5")
+                             .arg(data.size()).arg(sender.toString()).arg(senderPort).arg(op).arg(hex));
+            } else {
+                ++m_sbrRxLogSuppressed;
+            }
+        }
+
+        quint16 uni = 0;
+        quint8  seq = 0;
+        QByteArray dmx;
+        if (!decodeSacnDdp(data, &uni, &dmx, &seq)) { ++m_sbrDropCount; continue; }
+
+        m_sbrRxCount++;
+        m_sbrLastUni = uni;
+
+        // 真机调试: 出现新 Universe 时输出一次解码结果 (每个域仅记录一次)
+        if (!m_sbrLoggedUnis.contains(uni)) {
+            m_sbrLoggedUnis.insert(uni);
+            LOG_INFO(QString("[sACN桥接] 收到 Universe=%1 (组播 %2) seq=%3 priority=%4")
+                         .arg(uni).arg(sacnMulticastAddress(uni).toString())
+                         .arg(seq).arg(uchar(data.at(108))));
+        }
+
+        m_sbrLastDmx = dmx;
+
+        // 勾选「接收数据 → 实时输入页」时, 收到的帧按原始 Universe 送入实时输入监视
+        // (放在路由之前: 未匹配任何串口段的帧也能看到)
+        if (m_sbrFeedIn && m_sbrFeedIn->isChecked())
+            feedLiveUniverse(true, uni, m_sbrLastDmx, recvUs);
+
+        // 路由: 第一个 启用 && 同步槽位已打开 && universe ∈ [起始, 起始+覆盖数) 的行;
+        // 只更新该行的帧缓存并置脏, 实际发送交给统一节拍 tickSacnToDmxBatch
+        int targetIdx = -1;
+        for (int i = 0; i < kSacnToDmxOuts; ++i) {
+            SacnToDmxOutput &row = m_sbrOuts[i];
+            if (!row.chkEnabled || !row.chkEnabled->isChecked()
+                || row.slot < 0 || !m_sbrGroup.isOpen(row.slot)) continue;
+            const int start = row.spinStart ? row.spinStart->value() : 0;
+            const int span  = row.spinSpan  ? row.spinSpan->value()  : 1;
+            if (int(uni) >= start && int(uni) < start + span) { targetIdx = i; break; }
+        }
+        if (targetIdx < 0) {
+            ++m_sbrDropCount;
+            // 诊断: 每个被丢弃的 Universe 只提示一次, 便于定位串口段配置缺口
+            if (!m_sbrDropUnis.contains(uni)) {
+                m_sbrDropUnis.insert(uni);
+                LOG_INFO(QString("[sACN桥接] Universe=%1 未匹配任何启用的串口段, 帧被丢弃 (检查起始域/覆盖数或串口是否已打开)")
+                             .arg(uni));
+            }
+            continue;
+        }
+
+        SacnToDmxOutput &row = m_sbrOuts[targetIdx];
+        row.frame = m_sbrLastDmx;
+        row.dirty = true;
+        row.arrivedUs = recvUs;
+        if (m_sbrFeedOut && m_sbrFeedOut->isChecked())
+            feedLiveUniverse(false, uni, m_sbrLastDmx, recvUs);
+    }
+}
+
+// 统一节拍批量发送: 同 Art→DMX 页, 全部槽位的最新帧缓存一次性提交给同步发送组,
+// 各端口 worker 线程自旋等待到同一绝对时刻 (QPC) 齐发 BREAK
+void ArtNetRecorderMainWindow::tickSacnToDmxBatch() {
+    if (!m_sbrGroup.isRunning()) return;
+    QVector<QByteArray> frames(m_sbrGroup.count());
+    const qint64 nowUs = QDateTime::currentMSecsSinceEpoch() * 1000;
+    for (int i = 0; i < kSacnToDmxOuts; ++i) {
+        SacnToDmxOutput &row = m_sbrOuts[i];
+        if (row.slot < 0) continue;
+        frames[row.slot] = row.frame;   // 空缓存 = 发全零帧, 保持 DMX 连续刷新
+        if (row.dirty) {
+            m_sbrLastLatencyUs = nowUs - row.arrivedUs;
+            row.dirty = false;
+        }
+    }
+    m_sbrGroup.commit(frames, DmxSyncGroup::nowUs() + kDmxSyncLeadUs);
+
+    // 黑匣子发送日志: 每 2 秒输出各打开槽位的 端口/域/帧数(增量)/帧长/HEX 前缀
+    static QElapsedTimer sbrTxLogClock;
+    static QVector<qint64> sbrTxPrev;
+    if (!sbrTxLogClock.isValid()) {
+        sbrTxLogClock.start();
+    } else if (sbrTxLogClock.elapsed() >= 2000) {
+        sbrTxLogClock.restart();
+        sbrTxPrev.resize(m_sbrGroup.count());
+        QString s;
+        for (int i = 0; i < kSacnToDmxOuts; ++i) {
+            const int slot = m_sbrOuts[i].slot;
+            if (slot < 0 || !m_sbrGroup.isOpen(slot)) continue;
+            const qint64 cur = m_sbrGroup.framesSent(slot);
+            const qint64 dlt = cur - sbrTxPrev.value(slot);
+            sbrTxPrev[slot] = cur;
+            QString hex;
+            const QByteArray &fr = m_sbrOuts[i].frame;
+            for (int k = 0; k < qMin(12, fr.size()); ++k)
+                hex += QString(" %1").arg(static_cast<quint8>(fr[k]), 2, 16, QChar('0')).toUpper();
+            s += QString("port=%1 uni=%2 frames=%3(+%4) len=%5 hex=%6 | ")
+                    .arg(m_sbrOuts[i].cmbPort->currentText())
+                    .arg(m_sbrOuts[i].spinStart->value())
+                    .arg(cur).arg(dlt).arg(fr.size()).arg(hex.trimmed());
+        }
+        if (!s.isEmpty())
+            LOG_INFO(QString("[sACN-DMX-Tx 黑匣子] %1").arg(s.left(s.size() - 2)));
+    }
+}
+
+// 回环自测: 无外部 sACN 源时, 向 127.0.0.1:5568 自发一帧合法 E1.31 包
+// (Universe = 首个启用行的起始域, CH1=255), 验证接收解析/域段路由/串口发送全链路;
+// 用独立临时 socket 发送 (接收 socket 收不到自己发出的包)
+void ArtNetRecorderMainWindow::sendSacnLoopbackTest() {
+    quint16 uni = 1;
+    for (int i = 0; i < kSacnToDmxOuts; ++i) {
+        const SacnToDmxOutput &row = m_sbrOuts[i];
+        if (row.chkEnabled && row.chkEnabled->isChecked() && row.spinStart) {
+            uni = quint16(row.spinStart->value());
+            break;
+        }
+    }
+    if (m_sbrCid.size() != 16) m_sbrCid = makeTestCid();
+    QByteArray dmx(512, 0);
+    dmx[0] = char(255);
+    const quint16 port = quint16(m_sbrListenPort ? m_sbrListenPort->value() : 5568);
+    const QByteArray pkt = buildE131Packet(uni, dmx, m_sbrCid, 100, m_sbrTestSeq++, 0x00);
+    QUdpSocket tx;
+    const qint64 sent = tx.writeDatagram(pkt, QHostAddress(QHostAddress::LocalHost), port);
+    if (sent <= 0) {
+        appendLog(tr("sACN→DMX: 回环测试包发送失败 (%1)").arg(tx.errorString()), "error");
+        return;
+    }
+    appendLog(tr("sACN→DMX: 已发送回环测试包 → 127.0.0.1:%1, Universe=%2, CH1=255%3")
+                  .arg(port).arg(uni)
+                  .arg(m_sbrSocket ? QString()
+                                   : tr(" (桥接未启动, 开始转换后才会走串口)")),
+              "info");
+}
+
+QWidget *ArtNetRecorderMainWindow::buildPageSacnToDmx() {
+    auto *page = new QWidget();
+    auto *root = new QVBoxLayout(page);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(10);
+
+    auto *hint = new QLabel(tr("sACN (E1.31) → DMX512 转换测试 — 监听 UDP 5568 上的 E1.31 数据包 "
+                               "(组播 239.255.<net>.<uni> 每域一组, 启动时按启用行的域段自动加组; "
+                               "单播/广播到 5568 亦可直接接收), 支持最多 8 路 DMX 串口输出; "
+                               "每行按「起始 Universe (1..63999) + 覆盖域数」划分域段, 收到帧后路由到"
+                               "第一个匹配段所属串口 (同一帧只发一路, 不匹配任何启用段的帧计入丢弃). "
+                               "发送采用多线程绝对时刻同步模式: 收包只更新各串口帧缓存, 23ms 定时器 "
+                               "(~43Hz) 统一提交目标时刻, 每口独立 worker 线程自旋到同一 QPC 时刻齐发 "
+                               "BREAK, 与网络包到达时刻解耦. BREAK/MAB 由发送器按 250000 8N2 标准自动"
+                               "处理. 无外部源时可用「发送测试 sACN 包」自环验证, 或配合本机「sACN 测试」页."));
+    hint->setWordWrap(true);
+    hint->setStyleSheet("color:#8fb3d9; font-size:12px;");
+    root->addWidget(hint);
+
+    auto *cfgBody = new QWidget;
+    auto *cfg = new QVBoxLayout(cfgBody);
+    cfg->setContentsMargins(0, 0, 0, 0);
+    cfg->setSpacing(8);
+
+    // ---- 顶部: 监听端口 / 串口输出格式 / 输出选项 / 刷新 ----
+    auto *rowTop = new QHBoxLayout;
+    rowTop->setContentsMargins(0, 0, 0, 0);
+    m_sbrListenIp = new QLineEdit; m_sbrListenIp->setText("0.0.0.0");
+    m_sbrListenIp->setPlaceholderText(tr("0.0.0.0 / 本机 IP / 组播组 239.255.x.x"));
+    m_sbrListenIp->setToolTip(tr("接收 sACN 包的本地监听地址:<br>"
+        "0.0.0.0 = 所有网卡 (单播+广播, 并按启用行的域自动加入对应组播组)<br>"
+        "本机网卡 IP = 只收发往该地址的单播包<br>"
+        "239.x.x.x = 组播组地址, 只收发往该组的组播包 (universe→组: 239.255.(uni>>8).(uni&0xFF))<br>"
+        "修改后需重启桥接生效"));
+    m_sbrListenIp->setFixedWidth(120);
+    m_sbrListenPort = new QSpinBox; m_sbrListenPort->setRange(1, 65535); m_sbrListenPort->setValue(5568);
+    m_sbrListenPort->setToolTip(tr("sACN/E1.31 标准端口 5568; 改端口只能收单播/广播, 组播由发送端固定发往 5568"));
+    m_sbrBreakMode = new QComboBox;
+    m_sbrBreakMode->addItem(tr("自动 (检测 USB 芯片)"));
+    m_sbrBreakMode->addItem(tr("串口 Break（标准 DMX 接口）"));
+    m_sbrBreakMode->addItem(tr("波特率模拟（普通 RS485）"));
+    m_sbrBreakMode->addItem(tr("不发送 Break"));
+    m_sbrBreakMode->setToolTip(tr("DMX 串口输出帧的 BREAK 生成方式:\n"
+                                  "自动: 按各启用串口的 USB VID/PID 识别芯片并选择模式 — "
+                                  "FTDI/CP210x 用硬件 Break, CH340/PL2303/未知用波特率模拟 (检测结果逐口写入日志);\n"
+                                  "串口 Break: EscapeCommFunction SETBREAK, 标准 DMX 接口/USB-DMX 界面盒;\n"
+                                  "波特率模拟: 切 57600 发 1 字节 0x00 产生约 156µs 低电平再切回 250000, 普通 USB-RS485 芯片;\n"
+                                  "不发送 Break: 直接发起始码+数据, 接收端自行按间隔锁帧。"));
+    m_sbrFeedOut   = new QCheckBox(tr("转换结果 → 实时输出页"));
+    m_sbrFeedOut->setChecked(true);
+    m_sbrFeedIn    = new QCheckBox(tr("接收数据 → 实时输入页"));
+    m_sbrFeedIn->setChecked(true);
+    m_sbrFeedIn->setToolTip(tr("勾选后, 收到的 E1.31 帧 (按原始 Universe) 会同步写入实时输入页, 未匹配串口段的帧也可见"));
+    auto *btnRefresh = new QPushButton(tr("刷新端口"));
+    btnRefresh->setProperty("action", "tool");
+    auto *btnAutoCfg = new QPushButton(tr("自动配置串口段"));
+    btnAutoCfg->setProperty("action", "tool");
+    btnAutoCfg->setToolTip(tr("按 COM 号升序把可用串口映射到连续 Universe (每行 1 域, 1..N) 并启用,\n"
+                              "匹配 sACN 域从 1 开始的惯例, 避免帧因无匹配串口段被丢弃"));
+    auto *btnTestPkt = new QPushButton(tr("发送测试 sACN 包"));
+    btnTestPkt->setProperty("action", "tool");
+    btnTestPkt->setToolTip(tr("无外部 sACN 源时自发自收: 向 127.0.0.1:5568 发一帧合法 E1.31 包\n"
+                              "(Universe = 首个启用行的起始域, CH1=255), 验证接收解析与全链路"));
+    m_sbrLogAllRx = new QCheckBox(tr("记录入包"));
+    m_sbrLogAllRx->setToolTip(tr("把每个收到的 UDP 包原始 HEX 写入日志 (含非 E1.31/被过滤的包),\n"
+                                 "用于对照控台/抓包校准协议字段; 限流 30 行/秒, 诊断完建议关闭"));
+    rowTop->addWidget(new QLabel(tr("监听 IP:")));
+    rowTop->addWidget(m_sbrListenIp);
+    rowTop->addSpacing(10);
+    rowTop->addWidget(new QLabel(tr("监听 UDP 端口:")));
+    rowTop->addWidget(m_sbrListenPort);
+    rowTop->addSpacing(10);
+    rowTop->addWidget(new QLabel(tr("串口输出格式:")));
+    rowTop->addWidget(m_sbrBreakMode);
+    rowTop->addSpacing(18);
+    rowTop->addWidget(m_sbrFeedOut);
+    rowTop->addSpacing(12);
+    rowTop->addWidget(m_sbrFeedIn);
+    rowTop->addStretch();
+    rowTop->addWidget(m_sbrLogAllRx);
+    rowTop->addWidget(btnAutoCfg);
+    rowTop->addWidget(btnTestPkt);
+    rowTop->addWidget(btnRefresh);
+    cfg->addLayout(rowTop);
+
+    // ---- 输出配置表: 8 行 (启用 / 串口 / 起始 Universe / 覆盖域数 / 已发帧数) ----
+    auto *tbl = new QGridLayout;
+    tbl->setContentsMargins(0, 0, 0, 0);
+    tbl->setHorizontalSpacing(10);
+    tbl->setVerticalSpacing(6);
+
+    auto makeHead = [](const QString &t) {
+        auto *l = new QLabel(t);
+        l->setStyleSheet("color:#8fb3d9; font-size:12px;");
+        return l;
+    };
+    tbl->addWidget(makeHead(tr("#")),              0, 0);
+    tbl->addWidget(makeHead(tr("启用")),           0, 1);
+    tbl->addWidget(makeHead(tr("DMX 输出串口")),   0, 2);
+    tbl->addWidget(makeHead(tr("起始 Universe")),  0, 3);
+    tbl->addWidget(makeHead(tr("覆盖域数")),       0, 4);
+    tbl->addWidget(makeHead(tr("已发帧数")),       0, 5);
+
+    for (int i = 0; i < kSacnToDmxOuts; ++i) {
+        SacnToDmxOutput &row = m_sbrOuts[i];
+        auto *idx = makeHead(QString::number(i + 1));
+        idx->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        row.chkEnabled = new QCheckBox;
+        row.chkEnabled->setChecked(false);    // 默认不启用: 避免下拉框恰好指向某口时被误开 (由配置恢复)
+        row.cmbPort = new QComboBox; row.cmbPort->setMinimumWidth(170);
+        row.spinStart = new QSpinBox; row.spinStart->setRange(0, 63999); row.spinStart->setValue(i + 1);
+        row.spinSpan  = new QSpinBox; row.spinSpan->setRange(1, 8);      row.spinSpan->setValue(1);
+        row.lblSent = new QLabel("--");
+        row.lblSent->setStyleSheet("color:#00d4ff; font-size:13px; font-weight:bold; font-family:Consolas;");
+        tbl->addWidget(idx, i + 1, 0);
+        tbl->addWidget(row.chkEnabled, i + 1, 1, Qt::AlignCenter);
+        tbl->addWidget(row.cmbPort, i + 1, 2);
+        tbl->addWidget(row.spinStart, i + 1, 3);
+        tbl->addWidget(row.spinSpan, i + 1, 4);
+        tbl->addWidget(row.lblSent, i + 1, 5);
+    }
+    tbl->setColumnStretch(6, 1);
+    cfg->addLayout(tbl);
+
+    m_btnSbrToggle = new QPushButton(tr("▶ 开始转换"));
+    m_btnSbrToggle->setProperty("action", "start");
+    m_lblSbrState = new QLabel(tr("<span style='color:#8fb3d9'>未启动</span>"));
+    auto *rowBtn = new QHBoxLayout;
+    rowBtn->setContentsMargins(0, 0, 0, 0);
+    rowBtn->addWidget(m_btnSbrToggle);
+    rowBtn->addSpacing(12);
+    rowBtn->addWidget(m_lblSbrState);
+    rowBtn->addStretch();
+    cfg->addLayout(rowBtn);
+
+    root->addWidget(createCard(tr("转换参数"), cfgBody), 0);
+
+    // ---- 转换结果 ----
+    auto *statBody = new QWidget;
+    auto *st = new QGridLayout(statBody);
+    st->setContentsMargins(0, 0, 0, 0);
+    st->setHorizontalSpacing(18);
+    st->setVerticalSpacing(10);
+
+    auto makeStat = [](const QString &title, QLabel **out, QGridLayout *lay, int row, int col) {
+        auto *cap = new QLabel(title);
+        cap->setStyleSheet("color:#8fb3d9; font-size:12px;");
+        auto *val = new QLabel("--");
+        val->setStyleSheet("color:#00d4ff; font-size:18px; font-weight:bold; font-family:Consolas;");
+        auto *box = new QVBoxLayout;
+        box->setContentsMargins(0, 0, 0, 0);
+        box->setSpacing(2);
+        box->addWidget(cap);
+        box->addWidget(val);
+        lay->addLayout(box, row, col);
+        *out = val;
+    };
+
+    makeStat(tr("接收 sACN 帧"),  &m_lblSbrRxFrames, st, 0, 0);
+    makeStat(tr("发送 DMX 帧"),   &m_lblSbrTxFrames, st, 0, 1);
+    makeStat(tr("丢弃帧"),        &m_lblSbrDropped,  st, 0, 2);
+    makeStat(tr("最近域"),        &m_lblSbrLastUni,  st, 1, 0);
+    makeStat(tr("转换延迟"),      &m_lblSbrLatency,  st, 1, 1);
+    makeStat(tr("CH1"),           &m_lblSbrCh1,      st, 1, 2);
+
+    root->addWidget(createCard(tr("转换结果"), statBody), 0);
+    root->addStretch();
+
+    // 转换结果统计交给调度器统计组 (仅本页可见时执行)
+    addStatTask(page, [this]{
+        quint64 totalTx = 0;
+        for (int i = 0; i < kSacnToDmxOuts; ++i) {
+            const quint64 sent = m_sbrGroup.framesSent(m_sbrOuts[i].slot);
+            totalTx += sent;
+            if (m_sbrOuts[i].lblSent)
+                m_sbrOuts[i].lblSent->setText(m_sbrOuts[i].slot >= 0 ? QString::number(sent)
+                                                                     : QStringLiteral("--"));
+        }
+        if (m_lblSbrRxFrames) m_lblSbrRxFrames->setText(QString::number(m_sbrRxCount));
+        if (m_lblSbrTxFrames) m_lblSbrTxFrames->setText(QString::number(totalTx));
+        if (m_lblSbrDropped)  m_lblSbrDropped->setText(QString::number(m_sbrDropCount));
+        if (m_lblSbrLastUni)  m_lblSbrLastUni->setText(m_sbrRxCount ? QString::number(m_sbrLastUni) : "--");
+        if (m_lblSbrLatency)  m_lblSbrLatency->setText(m_sbrLastLatencyUs > 0
+                                                          ? QString("%1 µs").arg(m_sbrLastLatencyUs)
+                                                          : "--");
+        if (m_lblSbrCh1)      m_lblSbrCh1->setText(m_sbrLastDmx.size() >= 1
+                                                      ? QString::number(uchar(m_sbrLastDmx.at(0)))
+                                                      : "--");
+    });
+
+    connect(btnRefresh, &QPushButton::clicked, this, [this]{ refreshSacnToDmxPorts(); });
+    connect(btnTestPkt, &QPushButton::clicked, this, [this]{ sendSacnLoopbackTest(); });
+    connect(btnAutoCfg, &QPushButton::clicked, this, [this]{
+        // 自动配置串口段 (同 Art 页 autoConfigBridgeRows, 域从 1 起对齐 sACN 惯例)
+        if (m_sbrSocket) { appendLog(tr("sACN→DMX: 桥接运行中, 请先停止后再自动配置串口段")); return; }
+        const auto ports = QSerialPortInfo::availablePorts();
+        if (ports.isEmpty()) { appendLog(tr("sACN→DMX: 未发现任何串口, 无法自动配置")); return; }
+        // 系统枚举顺序不固定, 按端口名尾部数字自然升序, 保证映射结果可预测
+        QStringList names;
+        for (const QSerialPortInfo &pi : ports) names << pi.portName();
+        std::sort(names.begin(), names.end(), [](const QString &a, const QString &b) {
+            const int na = a.section(QRegularExpression("\\D+"), 1).toInt();
+            const int nb = b.section(QRegularExpression("\\D+"), 1).toInt();
+            return na != nb ? na < nb : a < b;
+        });
+        int n = 0;
+        for (int i = 0; i < kSacnToDmxOuts && i < names.size(); ++i) {
+            SacnToDmxOutput &row = m_sbrOuts[i];
+            if (!row.cmbPort) continue;
+            const int idx = row.cmbPort->findData(names[i]);
+            if (idx < 0) continue;
+            row.cmbPort->setCurrentIndex(idx);
+            if (row.spinStart) row.spinStart->setValue(i + 1);   // 行 i → Universe i+1
+            if (row.spinSpan)  row.spinSpan->setValue(1);        // 每个 DMX 输出口只承载 1 个 Universe
+            if (row.chkEnabled) row.chkEnabled->setChecked(true);
+            ++n;
+        }
+        // 未分配串口的行保持禁用, 避免空行干扰
+        for (int i = n; i < kSacnToDmxOuts; ++i)
+            if (m_sbrOuts[i].chkEnabled) m_sbrOuts[i].chkEnabled->setChecked(false);
+        appendLog(tr("sACN→DMX: 已自动配置 %1 个串口段: 串口 → Universe 1..%2 (每行 1 域, 已启用)")
+                      .arg(n).arg(n));
+    });
+    connect(m_btnSbrToggle, &QPushButton::clicked, this, [this]{
+        if (m_sbrSocket) stopSacnToDmx();
+        else startSacnToDmx();
+    });
+
+    refreshSacnToDmxPorts();
+
+    return page;
+}
+
+// ============================================================
 // 页面: DMX512 → Art-Net 转换测试
 //   最多 8 路串口接收 DMX512 帧, 各行按目标域转成 ArtDMX 数据报送往全局目标地址.
 // ============================================================
@@ -5216,7 +6172,29 @@ void ArtNetRecorderMainWindow::startNpuToDmx() {
             appendLog(tr("NPU→DMX: 输出 %1 已启用但未选择串口").arg(i + 1), "warn");
         syncNames << portName;
     }
-    const QStringList syncFailed = m_np2dGroup.start(syncNames);
+    // 串口输出格式: 下拉 0=自动检测 USB 芯片, 1..3 = breakMode 0..2
+    int np2dBm = m_np2dBreakMode ? m_np2dBreakMode->currentIndex() - 1 : 0;
+    if (np2dBm < 0) {
+        // 逐启用口识别芯片, 全部建议一致才采用; 混合时取第一个并告警
+        static const char *kBmNames[3] = { "串口 Break", "波特率模拟", "不发送 Break" };
+        int first = -1;
+        for (int i = 0; i < kNp2dOuts; ++i) {
+            Np2dOutput &row = m_np2dOuts[i];
+            if (!row.chkEnabled || !row.chkEnabled->isChecked() || !row.cmbPort) continue;
+            const QString pn = row.cmbPort->currentData().toString();
+            if (pn.isEmpty()) continue;
+            int sug = 1;
+            const QString chip = Dmx512Sender::detectUsbChip(pn, &sug);
+            appendLog(tr("NPU→DMX: 芯片检测 %1 = %2 → %3")
+                          .arg(pn, chip, kBmNames[sug]), "info");
+            if (first < 0) first = sug;
+            else if (sug != first)
+                appendLog(tr("NPU→DMX: 各串口芯片建议不一致, 统一采用 %1 (%2)")
+                              .arg(kBmNames[first], pn), "warn");
+        }
+        np2dBm = first < 0 ? 0 : first;
+    }
+    const QStringList syncFailed = m_np2dGroup.start(syncNames, 250000, np2dBm);
     int opened = 0;
     QStringList openedDesc;
     for (int i = 0; i < kNp2dOuts; ++i) {
@@ -5251,6 +6229,35 @@ void ArtNetRecorderMainWindow::startNpuToDmx() {
     if (manetMode) {
         m_np2dManet = new MaNet2Source(this);
         m_np2dManet->setAnnounceEnabled(true);   // 主动宣告, 让 onPC/控台的 NPU 设备列表发现本机
+        if (m_np2dDevName && !m_np2dDevName->text().trimmed().isEmpty())
+            m_np2dManet->setDeviceName(m_np2dDevName->text().trimmed());
+        if (m_np2dPairPw)
+            m_np2dManet->setPairingPassword(m_np2dPairPw->text());   // 空串 = MD5("") 与无密码控台一致
+        // MAC 覆盖: onPC 同机共用网卡时真实 MAC 与控台撞身份, 挑战会被控台拒绝
+        if (m_np2dMac) {
+            QString macTxt = m_np2dMac->text().trimmed();
+            macTxt.remove(':').remove('-').remove(' ');
+            const QByteArray mac6 = QByteArray::fromHex(macTxt.toLatin1());
+            if (macTxt.isEmpty()) {
+                appendLog(tr("Ma-Net2: MAC 留空, 使用网卡真实 MAC (与 onPC 同机时可能撞身份)"), "warn");
+            } else if (mac6.size() == 6) {
+                m_np2dManet->setMacAddress(mac6);
+                appendLog(tr("Ma-Net2: 模拟 NPU MAC 覆盖为 %1").arg(QString::fromLatin1(mac6.toHex(':'))), "info");
+            } else {
+                appendLog(tr("Ma-Net2: MAC 格式无效 \"%1\", 回落网卡真实 MAC").arg(macTxt), "warn");
+            }
+        }
+        // 目标控台 IP: 启动即用, 不等首包学习 (多控台共存环境必填)
+        if (m_np2dConsoleIp && !m_np2dConsoleIp->text().trimmed().isEmpty()) {
+            const QString cTxt = m_np2dConsoleIp->text().trimmed();
+            QHostAddress ca;
+            if (ca.setAddress(cTxt)) {
+                m_np2dManet->setConsoleHintIp(cTxt);
+                appendLog(tr("Ma-Net2: 目标控台 %1 (Presence/Join 控台字段启动即用)").arg(cTxt), "info");
+            } else {
+                appendLog(tr("Ma-Net2: 目标控台 IP 无效 \"%1\", 回落自动学习").arg(cTxt), "warn");
+            }
+        }
         connect(m_np2dManet, &MaNet2Source::frameReceived,
                 this, [this](const LightFrame &f){ onNp2dFrame(f); });
         // 握手/应答报文 HEX 进日志: 真机联调时对照控制台抓包校准字节布局
@@ -5294,8 +6301,11 @@ void ArtNetRecorderMainWindow::startNpuToDmx() {
     m_lblNp2dState->setText(tr("<span style='color:#00e676'>转换中</span> "
                                "<span style='color:#8fb3d9'>NPU %1:%2 → %3 路串口输出</span>")
                                 .arg(bindIp).arg(params.localPort).arg(opened));
-    appendLog(tr("NPU→DMX: 已开始 %1:%2 → %3 路串口 (250000 8N2): %4")
-                  .arg(bindIp).arg(params.localPort).arg(opened).arg(openedDesc.join(", ")),
+    appendLog(tr("NPU→DMX: 已开始 %1:%2 → %3 路串口 (250000 8N2, 格式: %5): %4")
+                  .arg(bindIp).arg(params.localPort).arg(opened)
+                  .arg(openedDesc.join(", "))
+                  .arg(m_np2dBreakMode ? m_np2dBreakMode->currentText()
+                                       : QStringLiteral("串口 Break")),
               "info");
 }
 
@@ -5369,136 +6379,6 @@ void ArtNetRecorderMainWindow::tickNp2dBatch() {
     m_np2dGroup.commit(frames, DmxSyncGroup::nowUs() + kDmxSyncLeadUs);
 }
 
-// ARTNET_UI_MANET2_SIM=1 自测: 本机脚本化模拟 grandMA2 控制台, 走完整 Ma-Net2
-// 握手序列 (发现→连接→订阅×4→心跳×3→DMX 流), 验证假 NPU 状态机与帧解析。
-// 不依赖串口: 只启动 MaNet2Source, 帧计数经 onNp2dFrame 正常路由 (无串口时计入丢弃)
-void ArtNetRecorderMainWindow::startManet2ConsoleSim() {
-    if (m_np2dManet || m_np2dSource) return;   // 转换已在运行, 不重复启动
-    m_np2dManet = new MaNet2Source(this);
-    connect(m_np2dManet, &MaNet2Source::frameReceived,
-            this, [this](const LightFrame &f){ onNp2dFrame(f); });
-    connect(m_np2dManet, &MaNet2Source::packetLogged,
-            this, [this](const QString &line){
-                appendLog(tr("Ma-Net2[模拟]: %1").arg(line), "info");
-                LOG_INFO("[MaNet2Sim] " + line);   // 无头验证: 同步到 Logger (stdout)
-            });
-    ConnectionParams params;
-    params.protocol = ProtocolType::Npu;
-    params.localBindAddress = QStringLiteral("127.0.0.1");
-    params.localPort = MaNet2::DEFAULT_PORT;
-    if (!m_np2dManet->start(params)) {
-        appendLog(tr("Ma-Net2[模拟]: 绑定 127.0.0.1:%1 失败").arg(MaNet2::DEFAULT_PORT), "error");
-        m_np2dManet->deleteLater(); m_np2dManet = nullptr;
-        return;
-    }
-    m_np2dManet->setAnnounceEnabled(true);   // 宣告: 广播 + 登记控台后单播直达 (供控台侧校验)
-
-    auto *console = new QUdpSocket(this);
-    auto seq = QSharedPointer<quint32>::create(1);   // singleShot 延迟执行, 必须共享持有
-    auto annRx = QSharedPointer<int>::create(0);     // 控台视角收到的宣告包计数
-    // 控台侧收包校准: 广播目的端口=8837 与假 NPU 监听端口相同, 本机回环无法用
-    // 两个 8837 socket 区分收发方, 故宣告另走单播直达本 socket; 此处逐包打印
-    // 头校验/opcode/HEX, 供与真机抓包对照校准宣告包格式
-    connect(console, &QUdpSocket::readyRead, console, [console, annRx]{
-        while (console->hasPendingDatagrams()) {
-            const QByteArray p = console->receiveDatagram().data();
-            const bool hdrOk = p.size() >= MaNet2::HEADER_SIZE
-                && quint16(quint8(p[0]) | (quint16(quint8(p[1])) << 8)) == MaNet2::HEADER_MAGIC
-                && quint16(quint8(p[2]) | (quint16(quint8(p[3])) << 8)) == quint16(p.size());
-            const quint16 op = hdrOk ? quint16(quint8(p[4]) | (quint16(quint8(p[5])) << 8)) : 0xFFFF;
-            // 宣告 = 设备端发出的 Discover_Request (应答 0x0101 也含设备名, 不能只按 payload 判)
-            const bool isAnn = hdrOk && op == MaNet2::Discover_Request && p.contains("Virtual NPU");
-            if (isAnn) ++(*annRx);
-            LOG_INFO(QString("[MaNet2Console] RX 0x%1 len=%2 头校验=%3%4 %5")
-                .arg(op, 4, 16, QChar('0')).arg(p.size())
-                .arg(hdrOk ? "OK" : "FAIL").arg(isAnn ? " [宣告]" : "")
-                .arg(QString(p.left(48).toHex())));
-        }
-    });
-    // 控制台→假 NPU 请求包构造 (布局与 MaNet2::HEADER 约定一致)
-    auto makeReq = [seq](quint16 opcode, const QByteArray &payload) {
-        QByteArray pkt(MaNet2::HEADER_SIZE + payload.size(), 0);
-        auto *d = reinterpret_cast<uchar*>(pkt.data());
-        const quint16 total = quint16(pkt.size());
-        d[0] = quint8(MaNet2::HEADER_MAGIC & 0xFF); d[1] = quint8(MaNet2::HEADER_MAGIC >> 8);
-        d[2] = quint8(total & 0xFF); d[3] = quint8(total >> 8);
-        d[4] = quint8(opcode & 0xFF); d[5] = quint8(opcode >> 8);
-        const quint32 s = (*seq)++;
-        d[8]  = quint8(s & 0xFF);        d[9]  = quint8((s >> 8) & 0xFF);
-        d[10] = quint8((s >> 16) & 0xFF); d[11] = quint8(s >> 24);
-        d[12] = 127; d[13] = 0; d[14] = 0; d[15] = 1;          // source 127.0.0.1
-        d[16] = 127; d[17] = 0; d[18] = 0; d[19] = 1;          // target 127.0.0.1
-        if (!payload.isEmpty())
-            std::memcpy(d + MaNet2::HEADER_SIZE, payload.constData(), payload.size());
-        return pkt;
-    };
-    auto sendReq = [console, makeReq](quint16 opcode, const QByteArray &payload) {
-        const QByteArray pkt = makeReq(opcode, payload);
-        console->writeDatagram(pkt, QHostAddress::LocalHost, MaNet2::DEFAULT_PORT);
-    };
-    auto u16le = [](quint16 v) {
-        // 注意: 不能用 QByteArray{char,char} 列表构造 (会匹配 (int size,char) 重载)
-        QByteArray b;
-        b.append(char(v & 0xFF));
-        b.append(char(v >> 8));
-        return b;
-    };
-
-    QTimer::singleShot(100, this, [sendReq]{ sendReq(MaNet2::Discover_Request, QByteArray()); });
-    QTimer::singleShot(300, this, [sendReq]{ sendReq(MaNet2::Connect_Request, QByteArray()); });
-    for (int u = 0; u < 4; ++u) {
-        QTimer::singleShot(500 + u * 100, this, [sendReq, u16le, u]{
-            sendReq(MaNet2::Subscribe_Request, u16le(quint16(u)));
-        });
-    }
-    for (int h = 0; h < 3; ++h) {
-        QTimer::singleShot(1000 + h * 200, this, [sendReq]{ sendReq(MaNet2::Heartbeat_Request, QByteArray()); });
-    }
-    // DMX 流: 4 个域各 10 帧斜坡 (offset0/len512)
-    for (int i = 0; i < 40; ++i) {
-        QTimer::singleShot(1700 + i * 25, this, [console, seq, u16le, i]{
-            const quint16 uni = quint16(i / 10);
-            // 规格: payload = [u16 uni][u16 offset][u16 len][2B 保留][512B 数据] (data@8)
-            QByteArray payload = u16le(uni) + u16le(0) + u16le(512) + QByteArray(2, char(0));
-            payload.append(QByteArray(512, char(10 + i * 6)));
-            QByteArray pkt(MaNet2::HEADER_SIZE + payload.size(), 0);
-            auto *d = reinterpret_cast<uchar*>(pkt.data());
-            const quint16 total = quint16(pkt.size());
-            d[0] = quint8(MaNet2::HEADER_MAGIC & 0xFF); d[1] = quint8(MaNet2::HEADER_MAGIC >> 8);
-            d[2] = quint8(total & 0xFF); d[3] = quint8(total >> 8);
-            d[4] = quint8(MaNet2::Stream & 0xFF); d[5] = quint8(MaNet2::Stream >> 8);
-            const quint32 s = (*seq)++;
-            d[8]  = quint8(s & 0xFF);        d[9]  = quint8((s >> 8) & 0xFF);
-            d[10] = quint8((s >> 16) & 0xFF); d[11] = quint8(s >> 24);
-            d[12] = 127; d[13] = 0; d[14] = 0; d[15] = 1;
-            d[16] = 127; d[17] = 0; d[18] = 0; d[19] = 1;
-            std::memcpy(d + MaNet2::HEADER_SIZE, payload.constData(), payload.size());
-            console->writeDatagram(pkt, QHostAddress::LocalHost, MaNet2::DEFAULT_PORT);
-        });
-    }
-    QTimer::singleShot(3200, this, [this, console, annRx]{
-        if (!m_np2dManet) return;
-        const bool pass = m_np2dManet->state() == MaNet2Source::State::Subscribed &&
-                          m_np2dManet->heartbeats() >= 3 && m_np2dRxCount >= 40;
-        const QString result = tr("Ma-Net2[模拟] 结果: 状态=%1 请求=%2 应答=%3 心跳=%4 DMX帧=%5 订阅域数=%6 控台收到宣告=%7次")
-                      .arg(m_np2dManet->stateName())
-                      .arg(m_np2dManet->requestsReceived())
-                      .arg(m_np2dManet->responsesSent())
-                      .arg(m_np2dManet->heartbeats())
-                      .arg(m_np2dRxCount)
-                      .arg(m_np2dManet->subscribedUniverses().size())
-                      .arg(*annRx);
-        appendLog(result, pass ? "info" : "error");
-        // 无头验证: 同步输出到 Logger (stdout)
-        if (pass) LOG_INFO("[MaNet2Sim] " + result);
-        else      LOG_ERROR("[MaNet2Sim][FAIL] " + result);
-        m_np2dManet->stop();
-        m_np2dManet->deleteLater(); m_np2dManet = nullptr;
-        console->close();
-        console->deleteLater();
-    });
-}
-
 QWidget *ArtNetRecorderMainWindow::buildPageNpuToDmx() {
     auto *page = new QWidget();
     auto *root = new QVBoxLayout(page);
@@ -5512,8 +6392,9 @@ QWidget *ArtNetRecorderMainWindow::buildPageNpuToDmx() {
                                "统一提交目标时刻, 每口独立 worker 线程自旋到同一 QPC 时刻齐发 BREAK, "
                                "8 路偏差数十微秒级. "
                                "BREAK/MAB 由发送器按 250000 8N2 标准自动处理. "
-                               "「Ma-Net2 (真控台·假 NPU)」模式: 本机模拟 NPU 设备响应 grandMA2 控制台的 "
-                               "发现/连接/订阅/心跳握手 (UDP 8837), 并接收其推送的 DMX 流."));
+                               "「MA-Net2 (组播·登记)」模式: 本机加入 MA-Net2 组播组 "
+                               "236.4.0.0:29998 (会话) + 236.4.0.4~7:29999 (数据), 解析抓包实证的 48B 包头接收 DMX, "
+                               "并周期发送 Presence 登记报文, 使控台 MA-Net2 设备列表出现本机."));
     hint->setWordWrap(true);
     hint->setStyleSheet("color:#8fb3d9; font-size:12px;");
     root->addWidget(hint);
@@ -5528,13 +6409,42 @@ QWidget *ArtNetRecorderMainWindow::buildPageNpuToDmx() {
     rowTop->setContentsMargins(0, 0, 0, 0);
     m_cmbNp2dProto = new QComboBox;
     m_cmbNp2dProto->addItem(tr("简化 NPU (UDP 9999)"), 0);
-    m_cmbNp2dProto->addItem(tr("Ma-Net2 (真控台·假 NPU)"), 1);
-    m_cmbNp2dProto->setToolTip(tr("Ma-Net2 模式: 按社区逆向的 Ma-Net2 帧布局模拟 NPU 设备, "
-                                  "响应 grandMA2 控制台的发现/连接/订阅/心跳并接收其 DMX 推送 (默认端口 8837). "
-                                  "字节级布局未与真机校准, 握手报文 HEX 会打进日志便于对照抓包."));
+    m_cmbNp2dProto->addItem(tr("MA-Net2 (组播·登记)"), 1);
+    m_cmbNp2dProto->setToolTip(tr("MA-Net2 模式: 按真实抓包协议加入组播组 236.4.0.0:29998 + 236.4.0.4~7:29999, "
+                                  "解析 48B 包头接收 DMX (0x0092), 并周期发送 Presence(0x0080/0x3f80) 登记进控台. "
+                                  "入包 HEX 摘要会打进日志便于对照抓包."));
     m_np2dListenIp = new QLineEdit("0.0.0.0"); m_np2dListenIp->setMinimumWidth(120);
+    m_np2dConsoleIp = new QLineEdit; m_np2dConsoleIp->setMinimumWidth(110);
+    m_np2dConsoleIp->setPlaceholderText(QStringLiteral("192.168.1.23"));
+    m_np2dConsoleIp->setToolTip(tr("MA-Net2 模式: 目标控台 (onPC/grandMA2) 的 IP。\n"
+                                   "填写后 Presence/Join 的控台字段与单播应答从启动即用该值, 不必等首个控台报文;\n"
+                                   "留空 = 自动从收到的第一个控台包学习。实际学到不同控台时自动切换为真实控台。"));
+    m_np2dDevName = new QLineEdit(QStringLiteral("Virtual NPU")); m_np2dDevName->setMinimumWidth(110);
+    m_np2dDevName->setToolTip(tr("MA-Net2 模式: 模拟 NPU 在控台设备列表显示的名称 (≤31 字符)"));
+    m_np2dPairPw = new QLineEdit; m_np2dPairPw->setMinimumWidth(90);
+    m_np2dPairPw->setEchoMode(QLineEdit::Password);
+    m_np2dPairPw->setPlaceholderText(tr("无"));
+    m_np2dPairPw->setToolTip(tr("MA-Net2 模式: 控台 Setup 里设置的配对密码, 留空 = 未设密码 (密钥=MD5(空))"));
+    m_np2dMac = new QLineEdit(QStringLiteral("A0AD9F010203")); m_np2dMac->setMinimumWidth(110);
+    m_np2dMac->setToolTip(tr("MA-Net2 模式: 模拟 NPU 的 MAC (12 位十六进制, 可含冒号/横线)。\n"
+                              "控台校验 MA Lighting OUI 前缀 a0:ad:9f (真实 NPU .98 = a0ad9f5dc2ac),\n"
+                              "非此前缀的 MAC 入会后会被持续 0x0081 轮询而停留红色。\n"
+                              "留空 = 用网卡真实 MAC —— 注意 onPC 控台模拟器与本机共用同一网卡时,\n"
+                              "两者 MAC 相同会导致控台把模拟 NPU 当成自己而拒绝配对 (永远红色)。\n"
+                              "同机跑多个模拟 NPU 实例时每实例必须不同 MAC。"));
     m_np2dListenPort = new QSpinBox; m_np2dListenPort->setRange(1, 65535);
     m_np2dListenPort->setValue(NpuProtocol::DEFAULT_PORT);
+    m_np2dBreakMode = new QComboBox;
+    m_np2dBreakMode->addItem(tr("自动 (检测 USB 芯片)"));
+    m_np2dBreakMode->addItem(tr("串口 Break（标准 DMX 接口）"));
+    m_np2dBreakMode->addItem(tr("波特率模拟（普通 RS485）"));
+    m_np2dBreakMode->addItem(tr("不发送 Break"));
+    m_np2dBreakMode->setToolTip(tr("DMX 串口输出帧的 BREAK 生成方式:\n"
+                                   "自动: 按各启用串口的 USB VID/PID 识别芯片并选择模式 — "
+                                   "FTDI/CP210x 用硬件 Break, CH340/PL2303/未知用波特率模拟 (检测结果逐口写入日志);\n"
+                                   "串口 Break: EscapeCommFunction SETBREAK, 标准 DMX 接口/USB-DMX 界面盒;\n"
+                                   "波特率模拟: 切 57600 发 1 字节 0x00 产生约 156µs 低电平再切回 250000, 普通 USB-RS485 芯片;\n"
+                                   "不发送 Break: 直接发起始码+数据, 接收端自行按间隔锁帧。"));
     m_np2dFeedOut   = new QCheckBox(tr("转换结果 → 实时输出页"));
     m_np2dFeedOut->setChecked(true);
     m_np2dFeedIn    = new QCheckBox(tr("接收数据 → 实时输入页"));
@@ -5551,8 +6461,18 @@ QWidget *ArtNetRecorderMainWindow::buildPageNpuToDmx() {
     rowTop->addWidget(m_cmbNp2dProto);
     rowTop->addWidget(new QLabel(tr("监听 IP:")));
     rowTop->addWidget(m_np2dListenIp);
+    rowTop->addWidget(new QLabel(tr("目标控台 IP:")));
+    rowTop->addWidget(m_np2dConsoleIp);
+    rowTop->addWidget(new QLabel(tr("设备名:")));
+    rowTop->addWidget(m_np2dDevName);
+    rowTop->addWidget(new QLabel(tr("配对密码:")));
+    rowTop->addWidget(m_np2dPairPw);
+    rowTop->addWidget(new QLabel(tr("MAC:")));
+    rowTop->addWidget(m_np2dMac);
     rowTop->addWidget(new QLabel(tr("监听 UDP 端口:")));
     rowTop->addWidget(m_np2dListenPort);
+    rowTop->addWidget(new QLabel(tr("串口输出格式:")));
+    rowTop->addWidget(m_np2dBreakMode);
     rowTop->addSpacing(18);
     rowTop->addWidget(m_np2dFeedOut);
     rowTop->addSpacing(12);
@@ -5566,7 +6486,7 @@ QWidget *ArtNetRecorderMainWindow::buildPageNpuToDmx() {
     connect(m_cmbNp2dProto, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int){
         if (m_np2dSource || m_np2dManet) return;
         const bool manet = m_cmbNp2dProto && m_cmbNp2dProto->currentData().toInt() == 1;
-        m_np2dListenPort->setValue(manet ? MaNet2::DEFAULT_PORT : NpuProtocol::DEFAULT_PORT);
+        m_np2dListenPort->setValue(manet ? MaNet2::SESSION_PORT : NpuProtocol::DEFAULT_PORT);
     });
 
     // ---- 输出配置表: 8 行 (启用 / 串口 / 起始 Universe / 覆盖域数 / 已发帧数) ----
@@ -5677,10 +6597,12 @@ QWidget *ArtNetRecorderMainWindow::buildPageNpuToDmx() {
             QStringList uniStr;
             const auto unis = m_np2dManet->subscribedUniverses();
             for (quint16 u : unis) uniStr << QString::number(u);
-            m_lblNp2dManetInfo->setText(tr("Ma-Net2: %1 | 请求 %2 / 应答 %3 / 心跳 %4 | 订阅域 [%5]")
+            m_lblNp2dManetInfo->setText(tr("MA-Net2: %1 | 控台 %2 | show「%3」| 会话包 %4 / 数据包 %5 / 心跳 %6 | 域 [%7]")
                                             .arg(m_np2dManet->stateName())
-                                            .arg(m_np2dManet->requestsReceived())
-                                            .arg(m_np2dManet->responsesSent())
+                                            .arg(m_np2dManet->consoleAddress().isEmpty() ? tr("未发现") : m_np2dManet->consoleAddress())
+                                            .arg(m_np2dManet->showName().isEmpty() ? QStringLiteral("--") : m_np2dManet->showName())
+                                            .arg(m_np2dManet->sessionPackets())
+                                            .arg(m_np2dManet->dataPackets())
                                             .arg(m_np2dManet->heartbeats())
                                             .arg(uniStr.join(",")));
         }
@@ -5694,8 +6616,6 @@ QWidget *ArtNetRecorderMainWindow::buildPageNpuToDmx() {
 
     refreshNp2dPorts();
 
-    if (qEnvironmentVariableIntValue("ARTNET_UI_MANET2_SIM") == 1)
-        QTimer::singleShot(1200, this, [this]{ startManet2ConsoleSim(); });
 
     return page;
 }
@@ -6013,7 +6933,7 @@ QWidget *ArtNetRecorderMainWindow::buildPageSystem() {
 
         v->addWidget(makeLine(tr("RecorderEngine"),  tr("OK"),       "ok"));
         v->addWidget(makeLine(tr("SyncClockFactory"), tr("OK"),       "ok"));
-        v->addWidget(makeLine(tr("ArtNetReceiver"),   tr("未启动"),   "warn"));
+        v->addWidget(makeLine(tr("ArtNetReceiver (仅 CLI/生产路径)"), tr("UI 不使用"), "info"));
         v->addWidget(makeLine(tr("OutputManager"),    tr("OK"),       "ok"));
         v->addWidget(makeLine(tr("ArtRecStorage"),    tr("OK"),       "ok"));
         v->addWidget(makeLine(tr("Logger"),           tr("INFO"),     "info"));
@@ -6039,30 +6959,15 @@ QWidget *ArtNetRecorderMainWindow::buildPageSystem() {
 // ============================================================
 // 槽函数: 时钟 Tick / 引擎状态 / DMX 帧 / UI 定时刷新
 // ============================================================
-void ArtNetRecorderMainWindow::onClockTick(qint64 frameIdx, qint64 tsUs) {
-    m_tickCount++;
-    m_lblClockType->setText(syncClockTypeToString(m_clock->clockType()));
-    m_lblClockType->setProperty("badge", "ok");
-    m_lblClockType->style()->unpolish(m_lblClockType);
-    m_lblClockType->style()->polish(m_lblClockType);
-    m_lblClockFps->setText(QString::number(m_clock->frameRate()));
-    m_lblClockTs->setText(QString::number(tsUs));
-    m_lblClockFrameIdx->setText(QString::number(frameIdx));
-    m_lblClockCount->setText(QString::number(m_tickCount));
-
-    updateClockDisplay(tsUs, frameIdx, m_clock->frameRate());
-
-    if (m_tickCount % 30 == 0) {
-        logInfo(tr("Clock tick #%1  frame=%2  ts=%3 us")
-                    .arg(m_tickCount).arg(frameIdx).arg(tsUs));
-    }
-}
-
-// 右侧"实时时间码显示"大数字 (时钟 tick / 播放器时码共用)
-void ArtNetRecorderMainWindow::updateClockDisplay(qint64 tsUs, qint64 frameIdx, int fps) {
+// "实时时间码显示"大数字 (全部时间码源统一显示: SMPTE/时间戳/帧序号/实际帧率/源类型)
+void ArtNetRecorderMainWindow::updateClockDisplay(qint64 tsUs, qint64 frameIdx, int fps,
+                                                  SyncClockType type) {
     const int rate = qMax(1, fps);
     if (m_lblClockBigTs)    m_lblClockBigTs->setText(QString::number(tsUs));
     if (m_lblClockBigFrame) m_lblClockBigFrame->setText(QString::number(frameIdx));
+    if (m_lblClockBigFps)   m_lblClockBigFps->setText(QString::number(rate));
+    if (m_lblClockBigType && type != SyncClockType::Unknown)
+        m_lblClockBigType->setText(syncClockTypeToString(type));
     if (m_lblClockBigTc) {
         const qint64 totalFrames = qMax<qint64>(0, tsUs * rate / 1000000);
         const int ff = int(totalFrames % rate);
@@ -6075,13 +6980,217 @@ void ArtNetRecorderMainWindow::updateClockDisplay(qint64 tsUs, qint64 frameIdx, 
     }
 }
 
+void ArtNetRecorderMainWindow::onClockTick(qint64 frameIdx, qint64 tsUs) {
+    m_tickCount++;
+    updateClockDisplay(tsUs, frameIdx, m_clock ? m_clock->frameRate() : 0,
+                       m_clock ? m_clock->clockType() : SyncClockType::Unknown);
+
+    // 文件重演"采用当前时间源"模式: 每个时间码 tick 推进一帧
+    if (m_replayExtActive) replayExtStep(tsUs);
+
+    if (m_tickCount % 30 == 0) {
+        logInfo(tr("Clock tick #%1  frame=%2  ts=%3 us")
+                    .arg(m_tickCount).arg(frameIdx).arg(tsUs));
+    }
+}
+
+// 重演专用时钟: 勾选"采用当前时间源"但时间源未运行 (时间源按键=录制一体, 不应代点) 时,
+// 按重演文件原始帧率独立逐帧推进重演 + 仪表盘实时时间码, 不触发录制
+// (与内建时钟模式一致: 内部时钟帧率跟随文件, 不借用时间源配置帧率)。
+// 真实时钟 (录制) 中途启动 → 专用时钟自动让位, 改由 onClockTick 驱动。
+void ArtNetRecorderMainWindow::startReplayOwnClock() {
+    if (!m_replayClockTimer) {
+        m_replayClockTimer = new QTimer(this);
+        m_replayClockTimer->setTimerType(Qt::PreciseTimer);
+        connect(m_replayClockTimer, &QTimer::timeout, this, [this]{
+            if (!m_replayExtActive) { stopReplayOwnClock(); return; }
+            if (m_clock && m_clock->isRunning()) { stopReplayOwnClock(); return; }  // 让位真实时钟
+            ++m_replayClockFrame;
+            const qint64 tsUs = m_replayClockFrame * 1000000 / qMax(1, m_replayClockFps);
+            updateClockDisplay(tsUs, m_replayClockFrame, m_replayClockFps,
+                               SyncClockType(m_cmbClockType ? m_cmbClockType->currentData().toInt()
+                                                            : int(SyncClockType::InternalTimer)));
+            replayExtStep(tsUs);
+        });
+    }
+    // 帧率取文件头 (2997/5994 为百倍存储 29.97/59.94), 无效时回落 30
+    const quint16 hf = m_replayReader.header().frameRate;
+    const double fv  = (hf == 2997) ? 29.97 : (hf == 5994) ? 59.94 : double(hf);
+    m_replayClockFps   = fv > 0.0 ? qRound(fv) : 30;
+    m_replayClockFrame = 0;
+    m_replayClockTimer->start(qMax(4, 1000 / qMax(1, m_replayClockFps)));
+    logInfo(tr("重演专用时钟启动: %1 fps (跟随重演文件帧率, 不触发录制)").arg(m_replayClockFps));
+}
+
+void ArtNetRecorderMainWindow::stopReplayOwnClock() {
+    if (m_replayClockTimer) m_replayClockTimer->stop();
+}
+
+// "采用当前时间源"重演步进: 读文件下一帧, 每个 universe 构造 LightFrame (时间码取驱动时钟
+// tsUs) 喂给"输入数据"页 ArtRecFile tab — 与内建时钟源同一路径 (显示 + 选定输入源时注入引擎)
+void ArtNetRecorderMainWindow::replayExtStep(qint64 tsUs) {
+    qint64 frameIndex = 0, fileTs = 0;
+    QMap<int, QByteArray> universeData;
+    if (!m_replayReader.readNextFrame(frameIndex, fileTs, universeData)) {
+        m_replayExtActive = false;
+        stopReplayOwnClock();
+        m_replayReader.close();
+        logInfo(tr("重演文件播放到末尾 (当前时间源)"));
+        if (m_mediaPlayer && !m_mediaPlayer->filePath().isEmpty()) m_mediaPlayer->stop();
+        refreshReplayUi();
+        return;
+    }
+    m_replayExtFrame = frameIndex;
+    auto *tab = m_inputTabsData.value(ProtocolType::ArtRecFile, nullptr);
+    const auto &unis = m_replayReader.universes();
+    for (auto it = universeData.constBegin(); it != universeData.constEnd(); ++it) {
+        LightFrame lf;
+        lf.sourceProtocol = ProtocolType::ArtRecFile;
+        lf.universe = (it.key() >= 0 && it.key() < unis.size()) ? unis[it.key()].encoded() : 0;
+        lf.universeRaw = quint8(lf.universe & 0x0F);
+        lf.dmxData = it.value();
+        lf.timestampUs = tsUs;                      // 时间码跟随当前时间源
+        lf.sequence = quint32(frameIndex & 0xFFFFFFFF);
+        if (tab) onInputTabFrameReceived(tab, lf);
+    }
+}
+
+// 重演文件信息回显: 选中/输入路径后读取 .artrec 文件头, 显示帧率/时长/总帧数
+void ArtNetRecorderMainWindow::refreshReplayFileInfo() {
+    if (!m_lblReplayFileInfo) return;
+    const QString path = m_editReplayFile ? m_editReplayFile->text().trimmed() : QString();
+    if (path.isEmpty()) { m_lblReplayFileInfo->setText(tr("文件信息: --")); return; }
+    if (!QFileInfo::exists(path)) {
+        m_lblReplayFileInfo->setText(tr("文件信息: 文件不存在"));
+        return;
+    }
+    ArtRecReader r;
+    if (!r.open(path) || !r.isValid()) {
+        m_lblReplayFileInfo->setText(tr("文件信息: 非有效 .artrec 文件"));
+        return;
+    }
+    const ArtRecHeader &h = r.header();
+    // 帧率: 2997/5994 为百倍存储 (29.97/59.94), 其余按整数显示
+    QString fpsStr;
+    double fps = double(h.frameRate);
+    if (h.frameRate == 2997)      { fpsStr = QStringLiteral("29.97"); fps = 29.97; }
+    else if (h.frameRate == 5994) { fpsStr = QStringLiteral("59.94"); fps = 59.94; }
+    else                          { fpsStr = QString::number(h.frameRate); }
+    // 时长: 优先头部 totalDurationUs, 缺失时按 总帧数/帧率 推算
+    qint64 durUs = qint64(h.totalDurationUs);
+    if (durUs <= 0 && fps > 0.0) durUs = qint64(h.totalFrames * 1000000.0 / fps);
+    const qint64 totalSec = durUs / 1000000;
+    const QString durStr = QString("%1:%2:%3")
+        .arg(totalSec / 3600, 2, 10, QChar('0'))
+        .arg((totalSec / 60) % 60, 2, 10, QChar('0'))
+        .arg(totalSec % 60, 2, 10, QChar('0'));
+    m_lblReplayFileInfo->setText(
+        tr("文件信息: 帧率 %1 · 时长 %2 · 总帧数 %3").arg(fpsStr).arg(durStr).arg(h.totalFrames));
+    // 域信息回填: 文件 Universe 映射表 (编码域值, 与"重演域"过滤匹配口径一致) 填入重演域编辑框
+    if (m_editReplayUniverse) {
+        const QList<UniverseEntry> &unis = r.universes();
+        QStringList us;
+        us.reserve(unis.size());
+        for (const UniverseEntry &e : unis) us << QString::number(e.encoded());
+        m_editReplayUniverse->setText(us.join(", "));
+        m_editReplayUniverse->setToolTip(us.isEmpty()
+            ? tr("文件无域映射表")
+            : tr("来自文件域映射表 (%1 个域), 按编码域值匹配; 删减即过滤, 清空=全部域")
+                  .arg(us.size()));
+    }
+}
+
+// 重演卡 UI 同步: 按钮可用性 + 状态 badge + 进度回显。
+// 在开始/停止/播完时即时调用, tickUpdate 周期兜底 (内建模式播完/输入页手动停止
+// 导致源自行消失时, 由此处复位 m_replayBuiltinActive, 避免状态失真与按钮卡死)。
+void ArtNetRecorderMainWindow::refreshReplayUi() {
+    if (!m_btnReplayStart || !m_btnReplayStop) return;
+    auto *tab = m_inputTabsData.value(ProtocolType::ArtRecFile, nullptr);
+    if (m_replayBuiltinActive && (!tab || !tab->source)) {
+        m_replayBuiltinActive = false;
+        // 播完/输入页手动停止 → 播放器一同停止 (联动语义与主动停止一致)
+        if (m_mediaPlayer && !m_mediaPlayer->filePath().isEmpty()) m_mediaPlayer->stop();
+    }
+    // 卡死防护: 时间源模式重演但两个驱动 (真实时钟/重演专用时钟) 都不在跑 → 复位为空闲
+    if (m_replayExtActive && !(m_clock && m_clock->isRunning())
+        && !(m_replayClockTimer && m_replayClockTimer->isActive())) {
+        m_replayExtActive = false;
+        m_replayReader.close();
+    }
+
+    const bool running = m_replayExtActive || m_replayBuiltinActive;
+    m_btnReplayStart->setEnabled(!running);
+    m_btnReplayStop->setEnabled(running);
+
+    // 重演结束 (主动停止/播完/时间源联动停止/卡死复位) → 恢复重演开始前的输出源选择
+    if (m_replayOutFollowed && !running) {
+        m_replayOutFollowed = false;
+        setSelectedOutputSource(m_replayPrevOutSrc);
+    }
+
+    // 重演中锁定配置控件 (文件/浏览/输出/域/两个勾选项), 停止后放开
+    if (m_editReplayFile)     m_editReplayFile->setEnabled(!running);
+    if (m_btnReplayBrowse)    m_btnReplayBrowse->setEnabled(!running);
+    if (m_cmbReplayOut)       m_cmbReplayOut->setEnabled(!running);
+    if (m_editReplayUniverse) m_editReplayUniverse->setEnabled(!running);
+    if (m_chkReplayExtClock)  m_chkReplayExtClock->setEnabled(!running);
+    if (m_chkReplayLiveOut)   m_chkReplayLiveOut->setEnabled(!running);
+    if (m_chkReplayLiveIn)    m_chkReplayLiveIn->setEnabled(!running);
+
+    // 重演时间码/帧号回显: 内建=文件原始时码, 时间源模式=驱动时钟时码
+    if (m_lblReplayTs && m_lblReplayFrame) {
+        if (running && m_replayTsUs >= 0) {
+            const int rate = qMax(1, m_replayExtActive
+                ? ((m_clock && m_clock->isRunning()) ? m_clock->frameRate() : m_replayClockFps)
+                : (tab && tab->fps > 0 ? int(tab->fps + 0.5) : 30));
+            const qint64 totalFrames = qMax<qint64>(0, m_replayTsUs * rate / 1000000);
+            const qint64 totalSec = totalFrames / rate;
+            m_lblReplayTs->setText(QString("SMPTE %1:%2:%3:%4")
+                .arg(int(totalSec / 3600), 2, 10, QChar('0'))
+                .arg(int((totalSec / 60) % 60), 2, 10, QChar('0'))
+                .arg(int(totalSec % 60), 2, 10, QChar('0'))
+                .arg(int(totalFrames % rate), 2, 10, QChar('0')));
+            m_lblReplayFrame->setText(QString("帧: %1").arg(m_replayFrameIdx));
+        } else {
+            m_lblReplayTs->setText(tr("SMPTE: --"));
+            m_lblReplayFrame->setText(tr("帧: --"));
+            if (!running) { m_replayTsUs = -1; m_replayFrameIdx = -1; }
+        }
+    }
+
+    if (m_lblReplayState) {
+        m_lblReplayState->setText(running ? tr("重演中") : tr("空闲"));
+        m_lblReplayState->setProperty("badge", running ? "ok" : "idle");
+        m_lblReplayState->style()->unpolish(m_lblReplayState);
+        m_lblReplayState->style()->polish(m_lblReplayState);
+    }
+    if (m_lblReplayInfo) {
+        if (m_replayExtActive) {
+            const bool realClock = (m_clock && m_clock->isRunning());
+            const QString fmt = realClock ? tr("帧 %1/%2 · 时间源 %3fps")
+                                          : tr("帧 %1/%2 · 重演时钟 %3fps (文件帧率)");
+            m_lblReplayInfo->setText(fmt
+                .arg(m_replayExtFrame + 1)
+                .arg(m_replayReader.header().totalFrames)
+                .arg(realClock ? m_clock->frameRate() : m_replayClockFps));
+        } else if (m_replayBuiltinActive && tab) {
+            m_lblReplayInfo->setText(tr("已吐帧 %1 · 内建时钟 (文件帧率)").arg(tab->frameCount));
+        } else {
+            m_lblReplayInfo->setText(tr("--"));
+        }
+    }
+}
+
 void ArtNetRecorderMainWindow::onEngineStateChanged(RecordState state) {
     QString s; QString badge;
     switch (state) {
         case RecordState::Idle:        s = "IDLE";      badge = "idle";   break;
-        case RecordState::WaitingSync: s = "WAIT SYNC"; badge = "warn";   break;
-        case RecordState::Recording:   s = "RECORDING"; badge = "ok";    break;
-        case RecordState::Paused:      s = "PAUSED";    badge = "warn";   break;
+        case RecordState::WaitingSync: s = "WAIT SYNC"; badge = "warn";
+            if (m_lblClockRecInfo) m_lblClockRecInfo->setText(tr("⏳ 等待同步 (时码 / 输入数据首帧)…"));
+            break;
+        case RecordState::Recording:   s = "RECORDING"; badge = "ok";
+            if (m_lblClockRecInfo) m_lblClockRecInfo->setText(tr("⏺ 录制中"));
+            break;
         case RecordState::Stopped:     s = "STOPPED";   badge = "info";   break;
     }
     m_lblEngineState->setText(s);
@@ -6089,23 +7198,79 @@ void ArtNetRecorderMainWindow::onEngineStateChanged(RecordState state) {
     m_lblEngineState->style()->unpolish(m_lblEngineState);
     m_lblEngineState->style()->polish(m_lblEngineState);
 
+    // "实时时间码显示"卡状态 badge (与录制引擎状态同步)
+    if (m_lblClockBigState) {
+        m_lblClockBigState->setText(s);
+        m_lblClockBigState->setProperty("badge", badge);
+        m_lblClockBigState->style()->unpolish(m_lblClockBigState);
+        m_lblClockBigState->style()->polish(m_lblClockBigState);
+    }
+
+    // 录制链路运行中 (等同步/录制中) 锁定播放器 seek 与 播放/暂停 键, 避免跳帧/暂停;
+    // 非录制状态放开, 可自由拖动进度条/点波形预览视频或音频
+    if (m_mediaPlayer) {
+        const bool idle = state != RecordState::WaitingSync &&
+                          state != RecordState::Recording;
+        m_mediaPlayer->setSeekEnabled(idle);
+        m_mediaPlayer->setPlayEnabled(idle);
+    }
+
     if (state == RecordState::Recording) {
         logSuccess(tr("RecorderEngine 进入 RECORDING"));
         setStatusOk(tr("录制中"));
     } else if (state == RecordState::Stopped) {
         logInfo(tr("RecorderEngine 已停止"));
         setStatusNeutral(tr("已停止"));
+        // 录制结束: 恢复仪表盘按钮与配置输入, 释放引擎 (下次录制重建)
+        if (m_btnStart) m_btnStart->setEnabled(true);
+        if (m_btnStop)  m_btnStop->setEnabled(false);
+        if (m_editRecFile)     m_editRecFile->setEnabled(true);
+        if (m_editRecUniverse) m_editRecUniverse->setEnabled(true);
+        if (m_btnClkStart) m_btnClkStart->setEnabled(true);
+        if (m_btnClkStop)  m_btnClkStop->setEnabled(false);
+        if (m_cmbClockType) m_cmbClockType->setEnabled(true);
+        if (m_lblClockRecInfo) m_lblClockRecInfo->setText(tr("⏹ 已停止"));
+        // 停录: 停掉由录制自动启动的输出 Sink (手动启动的保留), 输出源卡回显
+        if (m_fwdSinkAutoStarted && m_recFwdTab) {
+            stopOutputTab(m_recFwdTab);
+            m_fwdSinkAutoStarted = false;
+        }
+        m_recFwdTab = nullptr;
+        // 引擎多目标模式: 转发计数取引擎 OutputManager 总发包数 (UI 释放引擎前读取)
+        const quint64 fwdTotal = m_fwdEngineMode && m_engine ? m_engine->forwardedPackets()
+                                                             : m_fwdSentCount;
+        m_fwdEngineMode = false;
+        if (m_lblOutputStatus) {
+            if (selectedOutputSource() != ProtocolType::Unknown) {
+                m_lblOutputStatus->setText(tr("已停止 (转发 %1 包)").arg(fwdTotal));
+                m_lblOutputStatus->setProperty("badge", "info");
+                m_lblOutputStatus->style()->unpolish(m_lblOutputStatus);
+                m_lblOutputStatus->style()->polish(m_lblOutputStatus);
+            } else {
+                refreshOutputSourceStatus();
+            }
+        }
+        if (m_engine) { m_engine->deleteLater(); m_engine = nullptr; }
+        // 停录: 恢复"录制输入源"/"转发输出源"单选钮可用 + 两卡重新回显
+        applyInputSourceSelection();
+        applyOutputSourceSelection();
+        refreshInputSourceStatus();
     }
 }
 
 void ArtNetRecorderMainWindow::onEngineFrameRecorded(qint64 frameIdx, qint64 tsUs) {
-    Q_UNUSED(tsUs);
     m_lblRecordFrames->setText(QString::number(frameIdx + 1));
+    m_lblRecordSecs->setText(QString::number(tsUs / 1000000.0, 'f', 1));
+    if (m_lblClockRecInfo)
+        m_lblClockRecInfo->setText(tr("⏺ 录制中 — %1 帧 / %2 s")
+                                       .arg(frameIdx + 1).arg(tsUs / 1000000.0, 0, 'f', 1));
+    // 输出源卡: 每个录制帧同步转发最新帧数据给选定 Sink
+    forwardRecordedFrame(frameIdx, tsUs);
 }
 
 void ArtNetRecorderMainWindow::onEngineFinished(qint64 frames, qint64 durationUs) {
     m_lblRecordFrames->setText(QString::number(frames));
-    m_lblRecordSecs->setText(QString::number(durationUs / 1000.0, 'f', 2));
+    m_lblRecordSecs->setText(QString::number(durationUs / 1000000.0, 'f', 2));
     logSuccess(tr("录制完成 — %1 帧, %2 ms").arg(frames).arg(durationUs / 1000));
 }
 
@@ -6114,238 +7279,699 @@ void ArtNetRecorderMainWindow::onEngineError(const QString &err) {
     setStatusError(err);
 }
 
-void ArtNetRecorderMainWindow::onArtNetDmxReceived(const ArtNetDmxFrame &frame) {
-    m_dmxPacketCount++;
-    m_lblArtNetPkts->setText(QString::number(m_dmxPacketCount));
+// onArtNetDmxReceived 已删除: 引擎内置接收器不再用于 UI 录制 (dmxFrameCaptured 无连接),
+// 输入源实时显示统一走 onInputSourceFrame ("输入数据"页 IProtocolSource 桥接, 含 Art-Net)
 
-    // Universe (encoded)
-    m_lblLastUniverse->setText(QString("0x%1").arg(quint16(frame.universe), 0, 16));
+// ============================================================
+// 仪表盘"输入源 / 输出源"单选卡 — 选择读取、状态回显、帧桥接
+// ============================================================
 
-    // 前 16 字节 HEX 预览 (dmxData 是 quint8[512] 固定数组, frame.length 是实际长度)
-    int take = qMin<int>(16, frame.length);
+ProtocolType ArtNetRecorderMainWindow::selectedInputSource() const {
+    if (!m_grpInputSel) return ProtocolType::Unknown;   // 未选择 (选择入口在输入页各卡片)
+    const int id = m_grpInputSel->checkedId();
+    return id >= 0 ? ProtocolType(id) : ProtocolType::Unknown;
+}
+
+ProtocolType ArtNetRecorderMainWindow::selectedOutputSource() const {
+    if (!m_grpOutputSel) return ProtocolType::Unknown;   // 无输出 (仅录制)
+    const int id = m_grpOutputSel->checkedId();
+    return id >= 0 ? ProtocolType(id) : ProtocolType::Unknown;  // -1 = "无输出 (仅录制)"
+}
+
+// 在"输入数据"页各源参数卡顶部插入"录制输入源"单选钮 (唯一选择入口):
+// 非独占 QButtonGroup + autoExclusive=false → 再次点击已选中项可取消选择
+void ArtNetRecorderMainWindow::addRecSourceRadio(ProtocolInputTab *data, QFormLayout *form) {
+    if (!m_grpInputSel) {
+        m_grpInputSel = new QButtonGroup(this);
+        m_grpInputSel->setExclusive(false);   // 手动管理互斥, 支持取消选择
+    }
+    data->radioRecSource = new QRadioButton(tr("录制输入源 (选中 = 唯一录制数据源)"));
+    data->radioRecSource->setAutoExclusive(false);
+    data->radioRecSource->setToolTip(
+        tr("选中后: 本源成为录制唯一输入源, 其他源的\"录制输入源\"与启动按钮禁用;\n"
+           "再次点击取消选择, 恢复全部可用; 录制进行中不可换源"));
+    m_grpInputSel->addButton(data->radioRecSource, int(data->type));
+    connect(data->radioRecSource, &QRadioButton::clicked, this,
+            [this, data]{ onInputSourceRadioClicked(data->type); });
+    form->insertRow(0, tr("录制选择:"), data->radioRecSource);
+}
+
+// 单选钮点击: 选中本源 / 再次点击已选中项 = 取消选择 (录制中禁止换源)
+void ArtNetRecorderMainWindow::onInputSourceRadioClicked(ProtocolType type) {
+    if (m_engine) { applyInputSourceSelection(); return; }   // 双保险: 录制中单选钮已禁用
+    ProtocolInputTab *tab = m_inputTabsData.value(type, nullptr);
+    // autoExclusive=false: 点击已选中项会自动取消勾选 → 组内无选中 = 未选择
+    if (tab && tab->radioRecSource && tab->radioRecSource->isChecked()) {
+        for (auto *t : m_inputTabsData)
+            if (t != tab && t->radioRecSource) t->radioRecSource->setChecked(false);
+    }
+    applyInputSourceSelection();
+    refreshInputSourceStatus();
+}
+
+// 三态禁用规则统一应用:
+//   录制中 → 全部单选钮禁用 (不许换源);
+//   已选某源 → 其他 tab 单选钮 + 启动按钮禁用 (本源保持可点以取消选择);
+//   未选择 → 全部恢复可用
+void ArtNetRecorderMainWindow::applyInputSourceSelection() {
+    const ProtocolType sel = selectedInputSource();
+    const bool noneSel = (sel == ProtocolType::Unknown);
+    const bool recording = (m_engine != nullptr);
+    for (auto it = m_inputTabsData.begin(); it != m_inputTabsData.end(); ++it) {
+        ProtocolInputTab *t = it.value();
+        const bool isSel = !noneSel && (it.key() == sel);
+        if (t->radioRecSource)
+            t->radioRecSource->setEnabled(!recording && (noneSel || isSel));
+        // 启动按钮: 运行中本就被 startInputTab 禁用; 停止后按选择规则恢复
+        if (t->btnStart)
+            t->btnStart->setEnabled(!recording && !t->source && (noneSel || isSel));
+    }
+}
+
+// 在"输出数据"页各源参数卡顶部插入"转发输出源"单选钮 (唯一选择入口, 镜像输入源模式):
+// 非独占 QButtonGroup + autoExclusive=false → 再次点击已选中项取消选择 = 回落"无输出 (仅录制)"
+void ArtNetRecorderMainWindow::addFwdSourceRadio(ProtocolOutputTab *data, QFormLayout *form) {
+    if (!m_grpOutputSel) {
+        m_grpOutputSel = new QButtonGroup(this);
+        m_grpOutputSel->setExclusive(false);   // 手动管理互斥, 支持取消选择
+    }
+    data->radioFwdSource = new QRadioButton(tr("转发输出源 (选中 = 录制转发目标)"));
+    data->radioFwdSource->setAutoExclusive(false);
+    data->radioFwdSource->setToolTip(
+        tr("选中后: 本目标成为录制唯一转发输出, 其他源的\"转发输出源\"与启动按钮禁用;\n"
+           "再次点击取消选择 → 自动回落\"无输出 (仅录制)\"; 录制进行中不可换目标"));
+    m_grpOutputSel->addButton(data->radioFwdSource, int(data->type));
+    connect(data->radioFwdSource, &QRadioButton::clicked, this,
+            [this, data]{ onFwdSourceRadioClicked(data->type); });
+    form->insertRow(0, tr("转发选择:"), data->radioFwdSource);
+}
+
+// 单选钮点击: 选中本目标 / 再次点击已选中项 = 取消选择 → 自动回落"无输出 (仅录制)"
+void ArtNetRecorderMainWindow::onFwdSourceRadioClicked(ProtocolType type) {
+    if (m_engine) { applyOutputSourceSelection(); return; }   // 双保险: 录制中单选钮已禁用
+    ProtocolOutputTab *tab = m_outputTabsData.value(type, nullptr);
+    // autoExclusive=false: 点击已选中项会自动取消勾选 → 回落无输出 (组内恒有选中)
+    if (tab && tab->radioFwdSource && tab->radioFwdSource->isChecked()) {
+        for (auto *t : m_outputTabsData)
+            if (t != tab && t->radioFwdSource) t->radioFwdSource->setChecked(false);
+        if (m_rbNoOutput) m_rbNoOutput->setChecked(false);   // 选中 tab 目标 → 取消"无输出"
+    } else if (m_rbNoOutput) {
+        m_rbNoOutput->setChecked(true);                      // 取消 tab 选择 → 等效选中"无输出"
+    }
+    applyOutputSourceSelection();
+    refreshOutputSourceStatus();
+}
+
+// "无输出 (仅录制)" 点击: 取消全部 tab 选择; 再点本项 = 保持选中 (组内恒有选中, 不回空态)
+void ArtNetRecorderMainWindow::onNoOutputRadioClicked() {
+    if (m_engine) { applyOutputSourceSelection(); return; }   // 双保险: 录制中单选钮已禁用
+    if (m_rbNoOutput && !m_rbNoOutput->isChecked())
+        m_rbNoOutput->setChecked(true);   // autoExclusive=false 点击已选中项会取消勾选 → 强制回选
+    for (auto *t : m_outputTabsData)
+        if (t->radioFwdSource) t->radioFwdSource->setChecked(false);
+    applyOutputSourceSelection();
+    refreshOutputSourceStatus();
+}
+
+// 三态禁用规则统一应用 (镜像 applyInputSourceSelection):
+//   录制中 → 全部单选钮禁用 (不许换目标);
+//   已选某目标 → 其他 tab 单选钮 + 启动按钮禁用 (本源保持可点以取消选择);
+//   "无输出 (仅录制)"选中 → 不锁任何 tab (全部可用, 手动启动输出仅作测试与录制无关)
+void ArtNetRecorderMainWindow::applyOutputSourceSelection() {
+    const ProtocolType sel = selectedOutputSource();
+    const bool noneSel = (sel == ProtocolType::Unknown);   // = "无输出"选中 (组内恒有选中)
+    const bool recording = (m_engine != nullptr);
+    if (m_rbNoOutput) m_rbNoOutput->setEnabled(!recording);
+    for (auto it = m_outputTabsData.begin(); it != m_outputTabsData.end(); ++it) {
+        ProtocolOutputTab *t = it.value();
+        const bool isSel = !noneSel && (it.key() == sel);
+        if (t->radioFwdSource)
+            t->radioFwdSource->setEnabled(!recording && (noneSel || isSel));
+        // 启动按钮: 运行中本就被 startOutputTab 禁用; 停止后按选择规则恢复
+        if (t->btnStart)
+            t->btnStart->setEnabled(!recording && !t->sink && (noneSel || isSel));
+    }
+}
+
+// 程序化设置输出源选择 (重演联动: 输出源跟随重演输出):
+// 镜像单选钮点击逻辑 — Unknown 回落"无输出 (仅录制)", 协议类型选中对应 tab 单选钮;
+// 录制进行中禁止换源 (转发目标锁定), 直接忽略
+void ArtNetRecorderMainWindow::setSelectedOutputSource(ProtocolType type) {
+    if (m_engine) return;
+    if (type == ProtocolType::Unknown) {
+        for (auto *t : m_outputTabsData)
+            if (t->radioFwdSource) t->radioFwdSource->setChecked(false);
+        if (m_rbNoOutput) m_rbNoOutput->setChecked(true);
+    } else {
+        ProtocolOutputTab *tab = m_outputTabsData.value(type, nullptr);
+        if (!tab || !tab->radioFwdSource) return;
+        for (auto *t : m_outputTabsData)
+            if (t != tab && t->radioFwdSource) t->radioFwdSource->setChecked(false);
+        tab->radioFwdSource->setChecked(true);
+        if (m_rbNoOutput) m_rbNoOutput->setChecked(false);
+    }
+    applyOutputSourceSelection();
+    refreshOutputSourceStatus();
+}
+
+// 输入源卡信息行回显: 显示选中了谁 (名称) + 该源真实数据信息 (统一路径, 含 Art-Net)
+void ArtNetRecorderMainWindow::refreshInputSourceStatus() {
+    if (!m_lblArtNetStatus) return;   // 卡片未构建 (构造期)
+    const ProtocolType sel = selectedInputSource();
+    // tab->source 非空 = 输入数据页该源运行中 (stopInputTab 置空)
+    ProtocolInputTab *tab = m_inputTabsData.value(sel, nullptr);
+    // 下拉回显当前选择 (信号阻塞防回环; ArtRec文件重演等下拉外类型回落"未选择"),
+    // 接收控制按钮镜像 tab 启动/停止可用性 (录制中禁启动, 运行中禁启动可停止)
+    if (m_cmbInputSrc) {
+        const QSignalBlocker blk(m_cmbInputSrc);
+        const int idx = m_cmbInputSrc->findData(int(sel));
+        m_cmbInputSrc->setCurrentIndex(idx >= 0 ? idx : 0);
+        m_cmbInputSrc->setEnabled(m_engine == nullptr);
+    }
+    const bool hasSel = (sel != ProtocolType::Unknown);
+    if (m_btnInputStart)
+        m_btnInputStart->setEnabled(hasSel && tab && !tab->source && !m_engine);
+    if (m_btnInputStop)
+        m_btnInputStop->setEnabled(hasSel && tab && tab->source != nullptr);
+    QString text; QString badge;
+    if (sel == ProtocolType::Unknown) { text = tr("未选择输入源");  badge = "idle"; }
+    else if (!tab)               { text = tr("无输入页");        badge = "error"; }
+    else if (tab->source)   { text = tr("运行中 (输入页)"); badge = "ok"; }
+    else                    { text = tr("未启动");          badge = "warn"; }
+    QString loc;
+    if (tab && sel != ProtocolType::Unknown) {
+        if (tab->editSerialPort && !tab->editSerialPort->text().trimmed().isEmpty())
+            loc = tab->editSerialPort->text().trimmed();
+        else if (tab->editFilePath && !tab->editFilePath->text().trimmed().isEmpty())
+            loc = QFileInfo(tab->editFilePath->text().trimmed()).fileName();
+        else if (tab->spinPort)
+            loc = QString::number(tab->spinPort->value());
+    }
+    if (m_lblArtNetPort)
+        m_lblArtNetPort->setText(loc.isEmpty() ? tr("--") : loc);
+    m_lblArtNetStatus->setText(text);
+    m_lblArtNetStatus->setProperty("badge", badge);
+    m_lblArtNetStatus->style()->unpolish(m_lblArtNetStatus);
+    m_lblArtNetStatus->style()->polish(m_lblArtNetStatus);
+    if (m_lblArtNetPkts)
+        m_lblArtNetPkts->setText(QString::number(m_extInputPktCount));
+}
+
+// 最近发送帧 DMX 前 16 字节 HEX 预览 (与输入源卡"数据预览"同格式)
+static QString dmxHexPreview16(const QByteArray &dmx) {
+    const int take = qMin<int>(16, dmx.size());
     QString hex;
     for (int i = 0; i < take; ++i)
-        hex += QString("%1 ").arg(frame.dmxData[i], 2, 16, QChar('0')).toUpper();
-    m_lblLastUniverseData->setText(hex.trimmed());
-    m_lblLastUniverseData->setToolTip(
-        tr("Universe 0x%1, %2 字节有效").arg(quint16(frame.universe), 0, 16).arg(frame.length));
+        hex += QString("%1 ").arg(uchar(dmx[i]), 2, 16, QChar('0')).toUpper();
+    return hex.trimmed();
+}
 
-    if (m_lblArtNetStatus->property("badge").toString() != "ok") {
-        m_lblArtNetStatus->setText(tr("收集中..."));
+// 记录输出 tab 最近发送帧 → 仪表盘输出源卡"最近 Universe/数据预览" (仅当前选定目标即时回显)
+void ArtNetRecorderMainWindow::noteOutputSentFrame(ProtocolOutputTab *tab, quint16 universe,
+                                                   const QByteArray &dmx) {
+    if (!tab) return;
+    tab->lastUniverse = universe;
+    tab->lastData = dmx;
+    if (selectedOutputSource() != tab->type) return;
+    if (m_lblOutLastUniverse)
+        m_lblOutLastUniverse->setText(QString("0x%1").arg(universe, 0, 16));
+    if (m_lblOutDataHex)
+        m_lblOutDataHex->setText(dmxHexPreview16(dmx));
+}
+
+// 输出源卡状态行回显: 下拉回显 + 转发控制按钮可用性 + 目标 + 运行/未运行; 无输出 = 仅录制不转发
+void ArtNetRecorderMainWindow::refreshOutputSourceStatus() {
+    if (!m_lblOutputStatus) return;   // 卡片未构建 (构造期)
+    const ProtocolType sel = selectedOutputSource();
+    // 下拉回显当前选择 (信号阻塞防回环; Unknown = "无输出 (仅录制)" 首项),
+    // 转发控制按钮镜像 tab 启动/停止可用性 (录制中禁启动, 运行中禁启动可停止; 无输出全禁用)
+    ProtocolOutputTab *selTab = m_outputTabsData.value(sel, nullptr);
+    if (m_cmbOutputSrc) {
+        const QSignalBlocker blk(m_cmbOutputSrc);
+        m_cmbOutputSrc->setCurrentIndex(qMax(0, m_cmbOutputSrc->findData(int(sel))));
+        m_cmbOutputSrc->setEnabled(m_engine == nullptr);
+    }
+    const bool hasSel = (sel != ProtocolType::Unknown);
+    if (m_btnOutputStart)
+        m_btnOutputStart->setEnabled(hasSel && selTab && !selTab->sink && !m_engine);
+    if (m_btnOutputStop)
+        m_btnOutputStop->setEnabled(hasSel && selTab && selTab->sink != nullptr);
+    // 端口/通道: 串口类显示串口号, 网络类显示 目标IP:端口 (切源时按新 tab 配置回显)
+    QString loc;
+    if (hasSel && selTab) {
+        if (selTab->editSerialPort && !selTab->editSerialPort->text().trimmed().isEmpty())
+            loc = selTab->editSerialPort->text().trimmed();
+        else if (selTab->key == "dmx512")
+            loc = dmxOutputSummary(selTab);   // DMX512 多串口回退: "COM3→u0 COM4→u1"
+        else if (selTab->editRemoteAddr && !selTab->editRemoteAddr->text().trimmed().isEmpty())
+            loc = selTab->editRemoteAddr->text().trimmed()
+                  + (selTab->spinRemotePort ? QString(":%1").arg(selTab->spinRemotePort->value())
+                                            : QString());
+    }
+    if (m_lblOutPort) m_lblOutPort->setText(loc.isEmpty() ? tr("--") : loc);
+    // 最近发送帧信息 (各 tab 保留自己的最近帧, 切源回显对应 tab 的)
+    const bool hasLast = hasSel && selTab && !selTab->lastData.isEmpty();
+    if (m_lblOutLastUniverse)
+        m_lblOutLastUniverse->setText(hasLast ? QString("0x%1").arg(selTab->lastUniverse, 0, 16)
+                                              : tr("--"));
+    if (m_lblOutDataHex)
+        m_lblOutDataHex->setText(hasLast ? dmxHexPreview16(selTab->lastData) : tr("--"));
+    if (sel == ProtocolType::Unknown) {
+        m_lblOutputStatus->setText(tr("不转发"));
+        m_lblOutputStatus->setProperty("badge", "idle");
+    } else {
+        ProtocolOutputTab *tab = m_outputTabsData.value(sel, nullptr);
+        QString target;
+        if (tab && sel == ProtocolType::ArtNet && !tab->targets.isEmpty()) {
+            // 多目标列表非空: 录制转发走引擎侧全部目标 (概要显示)
+            target = tr("%1 个目标 [%2:%3%4]")
+                         .arg(tab->targets.size())
+                         .arg(tab->targets.first().first)
+                         .arg(tab->targets.first().second)
+                         .arg(tab->targets.size() > 1 ? tr(",…") : QString());
+        } else if (tab) {
+            if (tab->editSerialPort && !tab->editSerialPort->text().trimmed().isEmpty())
+                target = tab->editSerialPort->text().trimmed();
+            else if (tab->key == "dmx512")
+                target = dmxOutputSummary(tab);   // DMX512 多串口回退: "COM3→u0 COM4→u1"
+            else if (tab->editRemoteAddr)
+                target = QString("%1:%2")
+                    .arg(tab->editRemoteAddr->text().trimmed().isEmpty()
+                             ? tr("组播") : tab->editRemoteAddr->text().trimmed())
+                    .arg(tab->spinRemotePort ? tab->spinRemotePort->value() : 5568);
+        }
+        if (!tab) {
+            m_lblOutputStatus->setText(tr("无输出页"));
+            m_lblOutputStatus->setProperty("badge", "error");
+        } else if (tab->sink) {
+            m_lblOutputStatus->setText(tr("运行中 → %1").arg(target));
+            m_lblOutputStatus->setProperty("badge", "ok");
+        } else {
+            m_lblOutputStatus->setText(tr("%1 → %2 (未运行)").arg(protocolTypeToString(sel), target));
+            m_lblOutputStatus->setProperty("badge", "warn");
+        }
+    }
+    m_lblOutputStatus->style()->unpolish(m_lblOutputStatus);
+    m_lblOutputStatus->style()->polish(m_lblOutputStatus);
+}
+
+// 输入数据页选定外部源的帧桥接: 更新转发取样缓存 + 仪表盘信息行 + 注入引擎缓存
+void ArtNetRecorderMainWindow::onInputSourceFrame(ProtocolType type, const LightFrame &f) {
+    if (selectedInputSource() != type) return;   // 仅桥接当前选定外部输入源
+    m_recInputCache.insert(f.universe, f.dmxData);
+    m_extInputPktCount++;
+    if (m_lblArtNetPkts) m_lblArtNetPkts->setText(QString::number(m_extInputPktCount));
+    if (m_lblLastUniverse)
+        m_lblLastUniverse->setText(QString("0x%1").arg(quint16(f.universe), 0, 16));
+    if (m_lblLastUniverseData) {
+        const int take = qMin<int>(16, f.dmxData.size());
+        QString hex;
+        for (int i = 0; i < take; ++i)
+            hex += QString("%1 ").arg(uchar(f.dmxData[i]), 2, 16, QChar('0')).toUpper();
+        m_lblLastUniverseData->setText(hex.trimmed());
+        m_lblLastUniverseData->setToolTip(
+            tr("Universe 0x%1, %2 字节有效").arg(quint16(f.universe), 0, 16).arg(f.dmxData.size()));
+    }
+    if (m_lblArtNetStatus && m_lblArtNetStatus->property("badge").toString() != "ok") {
+        m_lblArtNetStatus->setText(tr("收集中 (外部源)"));
         m_lblArtNetStatus->setProperty("badge", "ok");
         m_lblArtNetStatus->style()->unpolish(m_lblArtNetStatus);
         m_lblArtNetStatus->style()->polish(m_lblArtNetStatus);
     }
+    // 引擎注入: 录制中更新 Universe 缓存供时钟节拍采样 (useExternalInput=false 时忽略)
+    if (m_engine) m_engine->injectExternalInputFrame(f.universe, f.dmxData);
+}
+
+// Art-Net 目标列表: 按 targets[idx] 在表格末尾追加一行 (#序号 | ip:端口 | 0)
+// (btnAdd 与 loadUiConfig 恢复共用)
+void ArtNetRecorderMainWindow::appendArtNetTargetRow(ProtocolOutputTab *tab, int idx) {
+    if (!tab || !tab->tblTargets || idx < 0 || idx >= tab->targets.size()) return;
+    QTableWidget *tbl = tab->tblTargets;
+    const int row = tbl->rowCount();
+    tbl->insertRow(row);
+    tbl->setItem(row, 0, new QTableWidgetItem(QString("#%1").arg(idx + 1)));
+    tbl->setItem(row, 1, new QTableWidgetItem(
+        QString("%1:%2").arg(tab->targets[idx].first).arg(tab->targets[idx].second)));
+    tbl->setItem(row, 2, new QTableWidgetItem("0"));
+}
+
+// 录制中刷新目标列表"已发送"列: 引擎侧多目标转发仅提供总发包数
+// (OutputManager::totalPacketsSent), 各目标行显示同一总数
+void ArtNetRecorderMainWindow::refreshArtNetTargetsSent() {
+    ProtocolOutputTab *tab = m_outputTabsData.value(ProtocolType::ArtNet, nullptr);
+    if (!tab || !tab->tblTargets) return;
+    const quint64 total = (m_engine && m_fwdEngineMode) ? m_engine->forwardedPackets() : 0;
+    for (int i = 0; i < tab->tblTargets->rowCount(); ++i)
+        if (auto *it = tab->tblTargets->item(i, 2)) it->setText(QString::number(total));
+}
+
+// 每个录制帧回调: 按录制 Universe 列表从取样缓存取最新帧, 发给选定输出 Sink
+void ArtNetRecorderMainWindow::forwardRecordedFrame(qint64 frameIndex, qint64 timestampUs) {
+    // Art-Net 多目标模式: 转发在引擎侧 OutputManager 完成, UI 仅节流刷新显示
+    if (m_fwdEngineMode) {
+        if (frameIndex % 10 == 0) {
+            refreshArtNetTargetsSent();
+            if (m_lblFwdSent)
+                m_lblFwdSent->setText(tr("已转发 %1 包").arg(m_engine ? m_engine->forwardedPackets() : 0));
+            // "实时输出"页: 引擎侧发送 UI 层无逐帧回调, 用每 Universe 最新缓存帧节流写入
+            for (const quint16 u : m_recUniverses) {
+                const auto it = m_recInputCache.constFind(u);
+                if (it != m_recInputCache.constEnd())
+                    feedLiveUniverse(false, u, it.value(), timestampUs);
+            }
+        }
+        return;
+    }
+    if (!m_recFwdTab || !m_recFwdTab->sink) return;
+    for (const quint16 u : m_recUniverses) {
+        const auto it = m_recInputCache.constFind(u);
+        if (it == m_recInputCache.constEnd()) continue;   // 该 Universe 尚无数据
+        LightFrame f;
+        f.sourceProtocol = m_recFwdTab->type;
+        f.universe       = u;
+        f.dmxData        = it.value();
+        f.timestampUs    = timestampUs;
+        f.sequence       = quint32(frameIndex & 0xFF);
+        if (m_recFwdTab->sink->sendFrame(f)) {
+            m_fwdSentCount++;
+            noteOutputSentFrame(m_recFwdTab, u, f.dmxData);
+            // 输出数据页实时显示 (与"测试发送/重演"同路径): 计数 + 柱状图 + 通道信息行
+            m_recFwdTab->sentCount++;
+            if (m_recFwdTab->lblSentCount)
+                m_recFwdTab->lblSentCount->setText(QString::number(m_recFwdTab->sentCount));
+            if (m_recFwdTab->bars) m_recFwdTab->bars->setData(f.dmxData);
+            updateChannelPanel(m_recFwdTab->lblChanInfo, u,
+                               m_clock ? double(m_clock->frameRate()) : 0.0,
+                               m_recFwdTab->sentCount, timestampUs);
+            // "实时输出"独立页: 转发数据按域写入
+            feedLiveUniverse(false, u, f.dmxData, timestampUs);
+        }
+    }
+    if (m_lblFwdSent) m_lblFwdSent->setText(tr("已转发 %1 包").arg(m_fwdSentCount));
 }
 
 void ArtNetRecorderMainWindow::onClockLooped(int cnt) {
     logSuccess(tr("时钟循环回零 — 第 %1 次").arg(cnt));
 }
 
-// 播放器时码 (FFmpeg 不可用时的退化模式): 用播放位置驱动时间码
-void ArtNetRecorderMainWindow::onPlayerClockTick() {
-    if (!m_mediaPlayer) return;
-
-    const int fps = m_spinFileFps ? qMax(1, m_spinFileFps->value()) : 30;
-    const qint64 posMs    = m_mediaPlayer->positionMs();
-    const qint64 tsUs     = posMs * 1000;
-    const qint64 frameIdx = posMs * fps / 1000;
-
-    m_tickCount++;
-    if (m_lblClockType) {
-        const auto type = SyncClockType(m_cmbClockType->currentData().toInt());
-        m_lblClockType->setText(syncClockTypeToString(type));
-        m_lblClockType->setProperty("badge", "ok");
-        m_lblClockType->style()->unpolish(m_lblClockType);
-        m_lblClockType->style()->polish(m_lblClockType);
-    }
-    if (m_lblClockFps)      m_lblClockFps->setText(QString::number(fps));
-    if (m_lblClockTs)       m_lblClockTs->setText(QString::number(tsUs));
-    if (m_lblClockFrameIdx) m_lblClockFrameIdx->setText(QString::number(frameIdx));
-    if (m_lblClockCount)    m_lblClockCount->setText(QString::number(m_tickCount));
-    updateClockDisplay(tsUs, frameIdx, fps);
-
-    if (m_tickCount % 30 == 0)
-        logInfo(tr("播放器 tick #%1  frame=%2  ts=%3 us")
-                    .arg(m_tickCount).arg(frameIdx).arg(tsUs));
-
-    // 媒体播放结束 → 自动停止
-    if (!m_mediaPlayer->isPlaying()) {
-        const qint64 dur = m_mediaPlayer->durationMs();
-        if (dur > 0 && posMs >= dur - 100) {
-            logWarn(tr("媒体播放结束"));
-            onStopClicked();
-        }
-    }
-}
-
 // ============================================================
 // 启动 / 停止 / 重置 (覆盖 TestWindowBase)
 // ============================================================
-void ArtNetRecorderMainWindow::onStartClicked() {
-    // 创建时钟 (按时间码源页配置)
-    if (m_clock) {
-        logWarn(tr("已有一个时钟在运行, 请先停止"));
+// ============================================================
+// 仪表盘"▶ 开始录制 / ■ 停止录制" → RecorderEngine 生产录制管线
+// 配置来源: 输出文件/Universe = 录制引擎卡片; 同步源/帧率/端口/媒体文件 = "时间码源配置"卡
+// ============================================================
+static QList<quint16> parseRecUniverseList(const QString &str) {
+    // 与 CLI parseUniverseList 同规则: 先按 16 进制解析, 失败再按 10 进制
+    QList<quint16> result;
+    const QStringList parts = str.split(',', Qt::SkipEmptyParts);
+    for (const QString &part : parts) {
+        const QString t = part.trimmed();
+        bool ok = false;
+        quint16 u = quint16(t.toInt(&ok, 16));
+        if (!ok) u = quint16(t.toInt(&ok, 10));
+        if (ok) result.append(u);
+    }
+    return result;
+}
+
+void ArtNetRecorderMainWindow::onRecordStartClicked() {
+    if (m_engine) {
+        logWarn(tr("录制引擎已在运行, 请先停止"));
         return;
     }
 
-    auto type = SyncClockType(m_cmbClockType->currentData().toInt());
-
-    // 时间码源只能选一种: 启动前校验该源必需的配置
-    if (type == SyncClockType::TimecodeFile || type == SyncClockType::VideoFile
-        || type == SyncClockType::AudioFile) {
-        if (m_editMediaFile->text().trimmed().isEmpty()) {
-            logError(tr("请先选择时间码/媒体文件 (%1)")
-                         .arg(syncClockTypeToString(type)));
-            setStatusError(tr("缺少文件配置"));
-            return;
-        }
-    } else if (type == SyncClockType::ArtNetTimeCode) {
-        if (m_editBindAddr->text().trimmed().isEmpty()) {
-            logError(tr("请填写 ArtNet 绑定地址"));
-            setStatusError(tr("缺少绑定地址"));
-            return;
-        }
-    } else if (type == SyncClockType::Unknown) {
-        logError(tr("未选择时间码源"));
-        setStatusError(tr("未选择时间码源"));
+    const QString path = m_editRecFile->text().trimmed();
+    if (path.isEmpty()) {
+        logError(tr("请先选择录制输出文件 (.artrec)"));
+        return;
+    }
+    const QList<quint16> universes = parseRecUniverseList(m_editRecUniverse->text());
+    if (universes.isEmpty()) {
+        logError(tr("Universe 列表为空或格式错误 (示例: 0,1,2,3)"));
         return;
     }
 
-    const bool isMediaSrc = (type == SyncClockType::AudioFile
-                             || type == SyncClockType::VideoFile);
+    // 同步源取自"时间码源"页的类型选择 (与手动启动时钟共用一套配置)
+    const auto clkType = static_cast<SyncClockType>(m_cmbClockType->currentData().toInt());
+    RecorderEngine::SyncSource src = RecorderEngine::SyncSource::InternalClock;
+    switch (clkType) {
+        case SyncClockType::InternalTimer:    src = RecorderEngine::SyncSource::InternalClock;   break;
+        case SyncClockType::VideoFile:        src = RecorderEngine::SyncSource::VideoFile;       break;
+        case SyncClockType::AudioFile:        src = RecorderEngine::SyncSource::AudioFile;       break;
+        case SyncClockType::ArtNetTimeCode:   src = RecorderEngine::SyncSource::ArtNetTimeCode;  break;
+        case SyncClockType::MidiMTC:          src = RecorderEngine::SyncSource::MidiMTC;         break;
+        case SyncClockType::TimecodeFile:     src = RecorderEngine::SyncSource::TimecodeFile;    break;
+        case SyncClockType::Unknown:          src = RecorderEngine::SyncSource::InternalClock;   break;
+    }
+    QString mediaPath;
+    if (src == RecorderEngine::SyncSource::VideoFile
+        || src == RecorderEngine::SyncSource::AudioFile) {
+        // 时间码源媒体文件 = 本页"媒体文件"行 (音视频源联动录制的主时钟文件, 由播放器播放)
+        mediaPath = m_editMediaFile ? m_editMediaFile->text().trimmed() : QString();
+        if (mediaPath.isEmpty()) {
+            logError(tr("请先选择时间码源的媒体文件"));
+            return;
+        }
+    }
 
-    SyncClockConfig cfg;
-    cfg.clockType    = type;
-    cfg.frameRate    = (isMediaSrc && m_spinFileFps) ? m_spinFileFps->value()
-                                                     : m_spinFps->value();
-    cfg.artNetPort   = quint16(m_spinArtNetPort->value());
-    cfg.artNetBindAddress = m_editBindAddr->text();
-    cfg.mediaFilePath = m_editMediaFile->text();
-    cfg.loopOnEnd    = m_chkLoopOnEnd->isChecked();
-    cfg.midiInputDeviceName = m_cmbMidiDevice->currentData().toString().trimmed();
-    // "自动选择第一个" → 显式指定 index 0, 触发真实 MIDI 绑定
-    if (type == SyncClockType::MidiMTC && cfg.midiInputDeviceName.isEmpty())
-        cfg.midiInputDeviceIndex = 0;
-    cfg.midiInputChannel    = quint8(m_spinMidiChannel->value());
-    cfg.timecodeFileHasRateHeader = m_chkFileRateHeader->isChecked();
+    RecorderEngine::Config cfg;
+    cfg.outputFilePath = path;
+    cfg.syncSource     = src;
+    cfg.mediaFilePath  = mediaPath;
+    cfg.universes      = universes;
+    // 帧率策略: 只有"内置定时器"允许手动设置帧率 (m_spinFps 仅该类型可见);
+    // 视频: 帧率 = 文件实际帧率, FFmpeg 自动探测, 探测不到拒绝启动 (无时间码则提示);
+    //       视频文件若无音频轨仅警告不拦截;
+    // 音频: 无视频帧率, 录制节拍默认 30fps, 但文件必须含音频轨 (无声音则拒绝启动);
+    // MIDI MTC: 实际帧率由外部时码决定 (信号驱动, 首帧到达后引擎采用检测值写文件头),
+    //   这里传 m_spinFps 仅作首帧前的占位初值;
+    // ArtNet TimeCode: UI 入口已移除 (引擎侧仍支持), 文件头强依赖 cfg.frameRate>0, 同样占位
+    const bool isVideoSrc = (clkType == SyncClockType::VideoFile);
+    const bool isAudioSrc = (clkType == SyncClockType::AudioFile);
+    const bool isMediaSrc = isVideoSrc || isAudioSrc;
+    if (isMediaSrc) {
+        const MediaProbeResult probe = probeMediaFile(mediaPath);
+        if (isVideoSrc) {
+            if (probe.fps <= 0) {
+                logError(tr("无法探测媒体帧率 (FFmpeg 不可用或文件无有效视频帧率), 已拒绝启动录制"));
+                return;
+            }
+            cfg.frameRate = probe.fps;
+#if defined(ARTNET_WITH_FFMPEG)
+            if (!probe.hasAudio)
+                logWarn(tr("视频文件无音频轨 (仅提示, 不影响录制)"));
+#endif
+        } else {
+#if defined(ARTNET_WITH_FFMPEG)
+            if (!probe.hasAudio) {
+                logError(tr("该文件没有音频轨, 无法作为音频时间码源, 已拒绝启动录制"));
+                return;
+            }
+#endif
+            // 音频文件无帧率概念: 录制节拍默认 30fps (主时钟为播放器位置)
+            cfg.frameRate = probe.fps > 0 ? probe.fps : 30;
+        }
+    } else {
+        cfg.frameRate = m_spinFps->value();
+    }
+    cfg.maxDurationUs  = 0;   // 手动停止
+    // Art-Net 接收端口/绑定地址不再透传: UI 统一走外部输入 (useExternalInput=true),
+    // 引擎不创建内置接收器; 接收参数由"输入数据"页 Art-Net tab 承担
+    // 不存在循环播放 (cfg.loopOnEnd 保持默认 false)
 
-    // 媒体源的退化路径: 生产时钟不可用 (未启用 FFmpeg) 时,
-    // 用本地播放器的播放位置驱动时间码, 保证 UI 可测
-    auto startPlayerClock = [this, &cfg, type, isMediaSrc]() -> bool {
-        const QString mediaPath = m_editMediaFile ? m_editMediaFile->text().trimmed() : QString();
-        if (!isMediaSrc || !m_mediaPlayer || mediaPath.isEmpty()) return false;
+    // MIDI 时间码源: 输入端口必选; 启动=等待 MTC 信号 (信号驱动启停);
+    // 勾选"同步输出"→ 收到的 MTC 原样转发到所选输出端口
+    const bool isMidiSrc = (clkType == SyncClockType::MidiMTC);
+    if (isMidiSrc) {
+        const QString midiIn = m_cmbMidiIn ? m_cmbMidiIn->currentText().trimmed() : QString();
+        if (midiIn.isEmpty()) {
+            logError(tr("未选择 MIDI 输入端口 (本机未枚举到 MIDI 输入设备)"));
+            return;
+        }
+        cfg.midiInputDeviceName = midiIn;
+        cfg.midiWaitSignal = true;
+        if (m_chkMidiThru && m_chkMidiThru->isChecked()) {
+            const QString midiOut = m_cmbMidiOut ? m_cmbMidiOut->currentText().trimmed() : QString();
+            if (midiOut.isEmpty()) {
+                logError(tr("已勾选\"同步输出\", 但未选择 MIDI 输出端口"));
+                return;
+            }
+            cfg.midiThruEnabled = true;
+            cfg.midiOutputDeviceName = midiOut;
+        }
+    }
 
-        if (m_mediaPlayer->filePath() != mediaPath)
+    // 输入源 (仪表盘"输入源"卡): 统一单一路径 — 无论选中哪个源 (含 Art-Net),
+    // 都录"输入数据"页已启动的 IProtocolSource, 经 injectExternalInputFrame 注入
+    // 引擎缓存; 引擎一律不创建内置接收器 (内置接收器仅 CLI/生产路径使用)
+    const ProtocolType inSel = selectedInputSource();
+    if (inSel == ProtocolType::Unknown) {
+        logError(tr("请先在输入数据页选择录制输入源 (各源卡片上的\"录制输入源\"单选钮)"));
+        return;
+    }
+    {
+        ProtocolInputTab *inTab = m_inputTabsData.value(inSel, nullptr);
+        if (!inTab || !inTab->source) {
+            logError(tr("请先在输入数据页启动 %1 源").arg(protocolTypeToString(inSel)));
+            return;
+        }
+    }
+    cfg.useExternalInput = true;
+    m_extInputPktCount = 0;
+    m_recInputCache.clear();
+    m_recUniverses = universes;
+
+    // 输出源 (选择入口在"输出数据"页各卡片"转发输出源"单选钮): 未选择 = 不转发;
+    // Art-Net 且目标列表非空 → 引擎侧多目标转发 (cfg.outputTargets, 不启动 tab Sink);
+    // 其余 (单目标) → 选定 Sink 未运行则用页面现有配置自动启动, 停录同时停掉
+    // (手动启动的不动), 转发在 UI 层按录制帧进行 (forwardRecordedFrame)。
+    // 自动启动失败仅记错误并继续录制 (不转发)
+    m_recFwdTab = nullptr;
+    m_fwdSinkAutoStarted = false;
+    m_fwdEngineMode = false;
+    m_fwdSentCount = 0;
+    const ProtocolType outSel = selectedOutputSource();
+    if (outSel != ProtocolType::Unknown) {
+        ProtocolOutputTab *outTab = m_outputTabsData.value(outSel, nullptr);
+        if (!outTab) {
+            logError(tr("无 %1 输出页, 本次录制不转发").arg(protocolTypeToString(outSel)));
+        } else if (outSel == ProtocolType::ArtNet && !outTab->targets.isEmpty()) {
+            // 多目标: 目标列表逐项映射为引擎输出目标 (过滤录制 Universe 列表,
+            // 与 UI 层单目标转发过滤一致); 引擎 OutputManager 每帧向全部目标发送
+            for (const auto &tp : outTab->targets) {
+                OutputTargetConfig t;
+                t.type            = OutputType::ArtNet;
+                t.artNetIp        = tp.first;
+                t.artNetPort      = quint16(tp.second);
+                t.filterUniverses = universes;
+                t.enabled         = true;
+                cfg.outputTargets.append(t);
+            }
+            cfg.enablePassthrough = true;
+            m_fwdEngineMode = true;
+            logInfo(tr("录制转发: 引擎侧多目标转发 (%1 个 Art-Net 目标)").arg(outTab->targets.size()));
+        } else {
+            if (!outTab->sink) {
+                startOutputTab(outTab);
+                m_fwdSinkAutoStarted = (outTab->sink != nullptr);
+            }
+            if (outTab->sink) m_recFwdTab = outTab;
+            else logError(tr("%1 Sink 启动失败, 本次录制不转发").arg(protocolTypeToString(outSel)));
+        }
+    }
+
+    // 音视频源: 联动录制 — 以"时间码源配置"卡"媒体文件"为主时钟文件, 由播放器播放,
+    // PlayerSyncClock (播放器位置) 注入引擎 externalClock, 时间码与所看/所听严格一致;
+    // 启停入口 = 播放器 ▶/■ (页内按钮隐藏), 播完 mediaEnded 自动停录
+    m_engine = new RecorderEngine(this);
+    if (isMediaSrc) {
+        // 录制启动一律以 m_editMediaFile 为准: 播放器当前文件不符则重新载入
+        // (允许用户此前在播放器另开文件预览, 但主时钟文件必须是时间码源媒体文件)
+        if (m_mediaPlayer->filePath() != mediaPath) {
             m_mediaPlayer->openFile(mediaPath);
+        }
         m_mediaPlayer->setTimecodeFrameRate(cfg.frameRate);
-        m_mediaPlayer->seekTo(0);
-        m_mediaPlayer->play();
-
-        m_usingPlayerClock = true;
-        m_tickCount = 0;
-        if (!m_playerClockTimer) {
-            m_playerClockTimer = new QTimer(this);
-            connect(m_playerClockTimer, &QTimer::timeout,
-                    this, &ArtNetRecorderMainWindow::onPlayerClockTick);
-        }
-        m_playerClockTimer->start(qMax(5, 1000 / qMax(1, cfg.frameRate)));
-        m_startWallUs = QDateTime::currentMSecsSinceEpoch() * 1000;
-
-        logWarn(tr("生产时钟不可用 (当前构建未启用 FFmpeg), 改用本地播放器驱动时码"));
-        logSuccess(tr("播放器时码已启动 — %1 @ %2 fps")
-                       .arg(syncClockTypeToString(type)).arg(cfg.frameRate));
-        setStatusOk(tr("播放器时码运行中"));
-        setStartEnabled(false);
-        setStopEnabled(true);
-        m_cmbClockType->setEnabled(false);
-        return true;
-    };
-
-    m_clock = SyncClockFactory::instance().create(type);
-    if (!m_clock) {
-        if (startPlayerClock()) return;
-        logError(tr("SyncClockFactory::create 失败, type=%1").arg(int(type)));
-        setStatusError(tr("创建时钟失败"));
-        return;
+        cfg.externalClock = new PlayerSyncClock(m_mediaPlayer, cfg.frameRate, m_engine);
     }
-
-    connect(m_clock, &ISyncClock::frameTick, this, &ArtNetRecorderMainWindow::onClockTick);
-    connect(m_clock, &ISyncClock::clockLooped, this, &ArtNetRecorderMainWindow::onClockLooped);
-    connect(m_clock, &ISyncClock::clockFinished, this, [this]{
-        logWarn(tr("时钟到达末尾 (clockFinished)"));
-        onStopClicked();   // 时钟已自行停止, 同步 UI 状态
+    connect(m_engine, &RecorderEngine::stateChanged,        this, &ArtNetRecorderMainWindow::onEngineStateChanged);
+    connect(m_engine, &RecorderEngine::frameRecorded,       this, &ArtNetRecorderMainWindow::onEngineFrameRecorded);
+    connect(m_engine, &RecorderEngine::recordingFinished,   this, &ArtNetRecorderMainWindow::onEngineFinished);
+    connect(m_engine, &RecorderEngine::errorOccurred,       this, &ArtNetRecorderMainWindow::onEngineError);
+    // 引擎状态文本: 仅在引擎已释放后显示 (如 "MIDI 信号中断, 已停止录制"),
+    // 录制中的周期状态不覆盖帧数回显
+    connect(m_engine, &RecorderEngine::statusUpdate, this, [this](const QString &s){
+        if (!m_engine && m_lblClockRecInfo) m_lblClockRecInfo->setText(QString("⏹ %1").arg(s));
     });
-    connect(m_clock, &ISyncClock::statusChanged, this, [this](const QString &s){ logInfo(s); });
-    connect(m_clock, &ISyncClock::errorOccurred, this, [this](const QString &e){ logError(e); });
 
-    m_tickCount = 0;
-    if (!m_clock->start(cfg)) {
-        delete m_clock; m_clock = nullptr;
-        if (startPlayerClock()) return;
-
-        logError(tr("时钟 start() 失败 — 端口/文件检查"));
-        setStatusError(tr("时钟启动失败"));
+    if (!m_engine->start(cfg)) {
+        logError(tr("录制启动失败: %1").arg(path));
+        m_engine->deleteLater();
+        m_engine = nullptr;
         return;
     }
+    // 音视频源: 引擎已就绪, 播放器开始播放主时钟文件 (PlayerSyncClock 随即跟位置出帧)
+    if (isMediaSrc) m_mediaPlayer->play();
 
-    m_startWallUs = QDateTime::currentMSecsSinceEpoch() * 1000;
-
-    // 音视频源: 让播放器同步从 0 开始播放, 画面/波形跟随时钟
-    if (isMediaSrc && m_mediaPlayer) {
-        const QString mediaPath = m_editMediaFile ? m_editMediaFile->text().trimmed() : QString();
-        if (!mediaPath.isEmpty()) {
-            if (m_mediaPlayer->filePath() != mediaPath)
-                m_mediaPlayer->openFile(mediaPath);
-            m_mediaPlayer->setTimecodeFrameRate(cfg.frameRate);
-            m_mediaPlayer->seekTo(0);
-            m_mediaPlayer->play();
-        }
+    m_btnStart->setEnabled(false);
+    m_btnStop->setEnabled(true);
+    m_editRecFile->setEnabled(false);
+    m_editRecUniverse->setEnabled(false);
+    // "时间码源配置"卡同步进入运行态 (启停按钮共用一套流程)
+    if (m_btnClkStart) m_btnClkStart->setEnabled(false);
+    if (m_btnClkStop)  m_btnClkStop->setEnabled(true);
+    if (m_cmbClockType) m_cmbClockType->setEnabled(false);
+    if (m_lblClockRecInfo) {
+        m_lblClockRecInfo->setText(isMidiSrc
+            ? tr("⏳ 等待 MTC 信号 (到达自动开始录制, 中断 >2s 自动停止)")
+            : tr("⏳ 等待输入源首帧 (到达自动开始录制) → %1").arg(QFileInfo(path).fileName()));
     }
+    // 仪表盘联动: 引擎内部时钟 tick 计数 (手动时钟在跑时不重复计数);
+    // 输入数据显示统一走"输入数据"页源桥接 (onInputSourceFrame), 引擎内置接收器不用于 UI
+    connect(m_engine, &RecorderEngine::clockTick, this, [this, clkType](qint64 frameIdx, qint64 tsUs){
+        if (m_clock) return;
+        m_tickCount++;
+        const int fps = m_engine ? m_engine->frameRate() : 30;
+        updateClockDisplay(tsUs, frameIdx, fps, clkType);
+    });
+    // 输入源/输出源卡回显 (录制链路运行态; 输入源显示"运行中 (输入页)")
+    applyInputSourceSelection();    // 录制中: "录制输入源"单选钮全部禁用 (不许换源)
+    applyOutputSourceSelection();   // 录制中: "转发输出源"单选钮全部禁用 (不许换目标)
+    refreshInputSourceStatus();
+    refreshOutputSourceStatus();
+    if (m_lblFwdSent) m_lblFwdSent->setText(tr("已转发 0 包"));
 
-    logSuccess(tr("时钟已启动 — %1 @ %2 fps")
-                   .arg(syncClockTypeToString(type)).arg(cfg.frameRate));
-    setStatusOk(tr("时钟运行中 — %1").arg(syncClockTypeToString(type)));
-    setStartEnabled(false);
-    setStopEnabled(true);
-    m_cmbClockType->setEnabled(false);   // 运行中不允许切换时间码源
+    if (isMidiSrc) {
+        logSuccess(tr("已启动, 等待 MTC 信号 → %1 (输入端口: %2%3, 帧率=信号检测值)")
+                       .arg(path).arg(cfg.midiInputDeviceName)
+                       .arg(cfg.midiThruEnabled ? QString(", 同步输出: %1").arg(cfg.midiOutputDeviceName)
+                                                : QString()));
+    } else {
+        logSuccess(tr("录制已启动 → %1 (%2 个 Universe @ %3fps, 同步源 %4)")
+                       .arg(path).arg(universes.size()).arg(cfg.frameRate)
+                       .arg(RecorderEngine::syncSourceToString(src)));
+    }
+}
+
+void ArtNetRecorderMainWindow::onRecordStopClicked() {
+    if (!m_engine) return;
+    m_engine->stop();   // 触发 stateChanged(Stopped) → 恢复按钮/释放引擎
+}
+
+void ArtNetRecorderMainWindow::onStartClicked() {
+    // 统一入口: 启动时间码 = 启动录制 (引擎内部时钟+接收+写文件, 时钟参数透传本页配置)
+    onRecordStartClicked();
 }
 
 void ArtNetRecorderMainWindow::onStopClicked() {
-    if (m_playerClockTimer) m_playerClockTimer->stop();
-    if (m_usingPlayerClock) {
-        if (m_mediaPlayer) m_mediaPlayer->pause();
-        m_usingPlayerClock = false;
-        logInfo(tr("播放器时码已停止 — 共 %1 tick").arg(m_tickCount));
+    // 联动: 时间码源停止 → 时间源模式重演一同停止 (重演专用时钟驱动的一并停表)
+    if (m_replayExtActive) {
+        m_replayExtActive = false;
+        stopReplayOwnClock();
+        m_replayReader.close();
+        logInfo(tr("时间源停止, 重演联动停止 (当前时间源)"));
+        refreshReplayUi();
     }
-    if (m_clock) {
-        m_clock->stop();
-        logInfo(tr("时钟已停止 — 共 %1 tick").arg(m_tickCount));
-        m_clock->deleteLater();
-        m_clock = nullptr;
-    }
-    if (m_cmbClockType) m_cmbClockType->setEnabled(true);
-    setStatusNeutral(tr("已停止"));
-    setStartEnabled(true);
-    setStopEnabled(false);
+    // 统一入口: 停止时间码 = 停止录制
+    onRecordStopClicked();
 }
 
 void ArtNetRecorderMainWindow::onResetClicked() {
     onStopClicked();
     m_tickCount = 0;
-    m_dmxPacketCount = 0;
-    m_lblClockCount->setText("0");
-    m_lblClockTs->setText("--");
-    m_lblClockFrameIdx->setText("--");
     m_lblRecordFrames->setText("0");
     m_lblRecordSecs->setText("0.00");
-    m_lblArtNetPkts->setText("0");
+    m_extInputPktCount = 0;
+    m_fwdSentCount = 0;
+    m_recInputCache.clear();
+    m_recUniverses.clear();
     m_lblLastUniverse->setText("--");
     m_lblLastUniverseData->setText("--");
-    m_lblArtNetStatus->setText(tr("未启动"));
-    m_lblArtNetStatus->setProperty("badge", "warn");
-    m_lblArtNetStatus->style()->unpolish(m_lblArtNetStatus);
-    m_lblArtNetStatus->style()->polish(m_lblArtNetStatus);
+    // 输入源/输出源卡重新回显 (计数复位 + 当前选择状态)
+    refreshInputSourceStatus();
+    refreshOutputSourceStatus();
+    refreshArtNetTargetsSent();   // Art-Net 目标列表"已发送"列清零
+    if (m_lblFwdSent) m_lblFwdSent->setText(tr("已转发 0 包"));
     setStatusNeutral(tr("已重置"));
     logInfo(tr("面板已重置"));
 }
@@ -6392,10 +8018,6 @@ void ArtNetRecorderMainWindow::onBtnOpenFileClicked() {
     setStatusOk(tr("已加载 %1").arg(QFileInfo(path).fileName()));
 }
 
-void ArtNetRecorderMainWindow::onBtnPlayFileClicked() {
-    logInfo(tr("模拟回放 — 请先在 '时间码源' 页面选择 VideoFile/TimecodeFile"));
-}
-
 // ============================================================
 // 页面 3: 输入数据 — 协议 Source Tab
 // ============================================================
@@ -6415,19 +8037,17 @@ QWidget *ArtNetRecorderMainWindow::buildPageInputData() {
     m_inputTabs = new QTabWidget(page);
     m_inputTabs->setDocumentMode(true);
 
-    // 6 个 tab
+    // 5 个 tab
     auto *artnetData = new ProtocolInputTab{ProtocolType::ArtNet};
     auto *npuData    = new ProtocolInputTab{ProtocolType::Npu};
     auto *dmxData    = new ProtocolInputTab{ProtocolType::Dmx512};
     auto *sacnData   = new ProtocolInputTab{ProtocolType::Sacn};
-    auto *rdmData    = new ProtocolInputTab{ProtocolType::ArtNet};   // RDM 走 Art-Net 通道
     auto *fileData   = new ProtocolInputTab{ProtocolType::ArtRecFile};
 
     artnetData->key = "artnet";
     npuData->key    = "npu";
     dmxData->key    = "dmx512";
     sacnData->key   = "sacn";
-    rdmData->key    = "rdm";
     fileData->key   = "artrecfile";
 
     m_inputTabsData[ProtocolType::ArtNet]     = artnetData;
@@ -6437,10 +8057,9 @@ QWidget *ArtNetRecorderMainWindow::buildPageInputData() {
     m_inputTabsData[ProtocolType::ArtRecFile] = fileData;
 
     m_inputTabs->addTab(buildInputTabArtNet(artnetData),     tr("🎨  ArtNet (UDP 6454)"));
-    m_inputTabs->addTab(buildInputTabNpu(npuData),           tr("🟠  MA NPU (Ma-Net2 UDP 9999)"));
+    m_inputTabs->addTab(buildInputTabNpu(npuData),           tr("🟠  MA MA-Net2 (组播 29998/29999)"));
     m_inputTabs->addTab(buildInputTabDmx512(dmxData),        tr("🔌  DMX512 (串口)"));
     m_inputTabs->addTab(buildInputTabSacn(sacnData),         tr("🟣  sACN / E1.31 (UDP 5568)"));
-    m_inputTabs->addTab(buildInputTabRdm(rdmData),           tr("🔵  RDM (ArtRDM 0x6000)"));
     m_inputTabs->addTab(buildInputTabArtRecFile(fileData),   tr("📂  ArtRec File (离线重演)"));
 
     root->addWidget(m_inputTabs, 1);
@@ -6479,6 +8098,7 @@ QWidget *ArtNetRecorderMainWindow::buildInputTabArtNet(ProtocolInputTab *data) {
         connect(data->btnStart, &QPushButton::clicked, this, [this,data]{ startInputTab(data); });
         connect(data->btnStop,  &QPushButton::clicked, this, [this,data]{ stopInputTab(data); });
 
+        addRecSourceRadio(data, form);   // 参数卡顶部: "录制输入源"单选钮 (选择入口)
         root->addWidget(createCard(tr("ArtNet 参数"), body), 0, 0);
     }
 
@@ -6525,28 +8145,6 @@ QWidget *ArtNetRecorderMainWindow::buildInputTabArtNet(ProtocolInputTab *data) {
 
     }
 
-    // === Universe 通道峰值表 ===
-    {
-        auto *body = new QWidget();
-        auto *v = new QVBoxLayout(body);
-        v->setContentsMargins(0, 0, 0, 0);
-
-        data->tblUniverses = new QTableWidget(body);
-        data->tblUniverses->setColumnCount(4);
-        data->tblUniverses->setHorizontalHeaderLabels({
-            tr("Universe"), tr("总帧"), tr("通道峰值 CH0-7"), tr("通道峰值 CH8-15")
-        });
-        data->tblUniverses->horizontalHeader()->setStretchLastSection(true);
-        data->tblUniverses->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        data->tblUniverses->setSelectionBehavior(QAbstractItemView::SelectRows);
-        v->addWidget(data->tblUniverses);
-
-        auto *peakCard = createCard(tr("Universe 通道峰值分布"), body);
-        peakCard->setMinimumHeight(90);
-        peakCard->setMaximumHeight(90);
-        root->addWidget(peakCard, 2, 0, 1, 2);
-    }
-
     root->setColumnStretch(0, 1);
     root->setColumnStretch(1, 1);
     root->setRowStretch(0, 0);
@@ -6589,6 +8187,7 @@ QWidget *ArtNetRecorderMainWindow::buildInputTabDmx512(ProtocolInputTab *data) {
         connect(data->btnStart, &QPushButton::clicked, this, [this,data]{ startInputTab(data); });
         connect(data->btnStop,  &QPushButton::clicked, this, [this,data]{ stopInputTab(data); });
 
+        addRecSourceRadio(data, form);   // 参数卡顶部: "录制输入源"单选钮 (选择入口)
         root->addWidget(createCard(tr("DMX512 参数"), body), 0, 0);
     }
 
@@ -6617,21 +8216,6 @@ QWidget *ArtNetRecorderMainWindow::buildInputTabDmx512(ProtocolInputTab *data) {
     dataCard->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     root->addWidget(dataCard, 1, 0, 1, 2);
 
-
-    // Universe 表 (DMX512 没有 Universe 概念, 这里表示"线路号")
-    auto *tblBody = new QWidget();
-    auto *tv = new QVBoxLayout(tblBody); tv->setContentsMargins(0,0,0,0);
-    data->tblUniverses = new QTableWidget(tblBody);
-    data->tblUniverses->setColumnCount(3);
-    data->tblUniverses->setHorizontalHeaderLabels({tr("线路/线路号"), tr("总帧"), tr("通道峰值 CH0-15")});
-    data->tblUniverses->horizontalHeader()->setStretchLastSection(true);
-    data->tblUniverses->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    tv->addWidget(data->tblUniverses);
-    auto *peakCard = createCard(tr("线路通道峰值分布"), tblBody);
-    peakCard->setMinimumHeight(90);
-        peakCard->setMaximumHeight(90);
-    root->addWidget(peakCard, 2, 0, 1, 2);
-
     root->setColumnStretch(0,1); root->setColumnStretch(1,1);
     root->setRowStretch(0,0); root->setRowStretch(1,1);
     return page;
@@ -6649,9 +8233,11 @@ QWidget *ArtNetRecorderMainWindow::buildInputTabNpu(ProtocolInputTab *data) {
         auto *form = new QFormLayout(body);
         form->setContentsMargins(0,0,0,0); form->setSpacing(6); form->setLabelAlignment(Qt::AlignRight);
         data->editBindAddr = new QLineEdit("0.0.0.0", body);
-        data->spinPort = new QSpinBox(body); data->spinPort->setRange(1024,65535); data->spinPort->setValue(9999);
+        data->editBindAddr->setToolTip(tr("MA-Net2 组播接收: 建议填本机有线网卡 IP (作为组播出口), 0.0.0.0 由系统选择"));
+        data->spinPort = new QSpinBox(body); data->spinPort->setRange(1024,65535); data->spinPort->setValue(29998);
+        data->spinPort->setToolTip(tr("MA-Net2 固定使用 29998(会话组播 236.4.0.0) / 29999(数据组播 236.4.0.4~7), 此端口仅展示"));
         form->addRow(tr("绑定地址:"), data->editBindAddr);
-        form->addRow(tr("监听端口:"), data->spinPort);
+        form->addRow(tr("会话端口:"), data->spinPort);
 
         auto *btnRow = new QHBoxLayout();
         data->btnStart = new QPushButton(tr("▶ 开始接收")); data->btnStart->setProperty("action","start");
@@ -6663,7 +8249,8 @@ QWidget *ArtNetRecorderMainWindow::buildInputTabNpu(ProtocolInputTab *data) {
         connect(data->btnStart, &QPushButton::clicked, this, [this,data]{ startInputTab(data); });
         connect(data->btnStop,  &QPushButton::clicked, this, [this,data]{ stopInputTab(data); });
 
-        root->addWidget(createCard(tr("MA NPU 参数"), body), 0, 0);
+        addRecSourceRadio(data, form);   // 参数卡顶部: "录制输入源"单选钮 (选择入口)
+        root->addWidget(createCard(tr("MA MA-Net2 参数"), body), 0, 0);
     }
 
     // 实时面板
@@ -6690,21 +8277,6 @@ QWidget *ArtNetRecorderMainWindow::buildInputTabNpu(ProtocolInputTab *data) {
                                 createChannelPanel(&data->lblChanInfo, &data->bars, page));
     dataCard->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     root->addWidget(dataCard, 1, 0, 1, 2);
-
-
-    // Universe 表
-    auto *tblBody = new QWidget();
-    auto *tv = new QVBoxLayout(tblBody); tv->setContentsMargins(0,0,0,0);
-    data->tblUniverses = new QTableWidget(tblBody);
-    data->tblUniverses->setColumnCount(4);
-    data->tblUniverses->setHorizontalHeaderLabels({tr("Universe (0-255)"), tr("DMX 包数"), tr("其他 OpCode"), tr("通道峰值 CH0-15")});
-    data->tblUniverses->horizontalHeader()->setStretchLastSection(true);
-    data->tblUniverses->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    tv->addWidget(data->tblUniverses);
-    auto *peakCard = createCard(tr("Universe 分布 (NPU)"), tblBody);
-    peakCard->setMinimumHeight(90);
-        peakCard->setMaximumHeight(90);
-    root->addWidget(peakCard, 2, 0, 1, 2);
 
     root->setColumnStretch(0,1); root->setColumnStretch(1,1);
     root->setRowStretch(0,0); root->setRowStretch(1,1);
@@ -6744,6 +8316,7 @@ QWidget *ArtNetRecorderMainWindow::buildInputTabSacn(ProtocolInputTab *data) {
         connect(data->btnStart, &QPushButton::clicked, this, [this,data]{ startInputTab(data); });
         connect(data->btnStop,  &QPushButton::clicked, this, [this,data]{ stopInputTab(data); });
 
+        addRecSourceRadio(data, form);   // 参数卡顶部: "录制输入源"单选钮 (选择入口)
         root->addWidget(createCard(tr("sACN (E1.31) 参数"), body), 0, 0);
     }
 
@@ -6785,118 +8358,6 @@ QWidget *ArtNetRecorderMainWindow::buildInputTabSacn(ProtocolInputTab *data) {
         dataCard->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
         root->addWidget(dataCard, 1, 0, 1, 2);
 
-    }
-
-    // === Universe 统计表 ===
-    {
-        auto *body = new QWidget();
-        auto *v = new QVBoxLayout(body); v->setContentsMargins(0,0,0,0);
-        data->tblUniverses = new QTableWidget(body);
-        data->tblUniverses->setColumnCount(4);
-        data->tblUniverses->setHorizontalHeaderLabels({tr("Universe"), tr("包数"), tr("优先级"), tr("来源 CID (前 8B)")});
-        data->tblUniverses->horizontalHeader()->setStretchLastSection(true);
-        data->tblUniverses->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        data->tblUniverses->setSelectionBehavior(QAbstractItemView::SelectRows);
-        v->addWidget(data->tblUniverses);
-        auto *peakCard = createCard(tr("sACN Universe 分布"), body);
-        peakCard->setMinimumHeight(90);
-        peakCard->setMaximumHeight(90);
-        root->addWidget(peakCard, 2, 0, 1, 2);
-    }
-
-    root->setColumnStretch(0,1); root->setColumnStretch(1,1);
-    root->setRowStretch(0,0); root->setRowStretch(1,1);
-    return page;
-}
-
-QWidget *ArtNetRecorderMainWindow::buildInputTabRdm(ProtocolInputTab *data) {
-    auto *page = new QWidget();
-    auto *root = new QGridLayout(page);
-    root->setContentsMargins(14,14,14,14);
-    root->setHorizontalSpacing(12); root->setVerticalSpacing(12);
-
-    // === 配置 ===
-    {
-        auto *body = new QWidget();
-        auto *form = new QFormLayout(body);
-        form->setContentsMargins(0,0,0,0); form->setSpacing(6); form->setLabelAlignment(Qt::AlignRight);
-
-        data->editBindAddr = new QLineEdit("0.0.0.0", body);
-        data->spinPort = new QSpinBox(body); data->spinPort->setRange(1024,65535); data->spinPort->setValue(6454);
-        form->addRow(tr("绑定地址:"), data->editBindAddr);
-        form->addRow(tr("Art-Net 端口:"), data->spinPort);
-
-        auto *note = new QLabel(tr("RDM 复用 Art-Net 通道: 监听 ArtRDM (0x6000) / ArtRDMSub (0x6100) 包"));
-        note->setStyleSheet("color: #4b6584; font-size: 11px;"); note->setWordWrap(true);
-        form->addRow(tr("说明:"), note);
-
-        auto *btnRow = new QHBoxLayout();
-        data->btnStart = new QPushButton(tr("▶ 开始接收")); data->btnStart->setProperty("action","start");
-        data->btnStop  = new QPushButton(tr("■ 停止"));     data->btnStop->setProperty("action","stop");
-        data->btnStop->setEnabled(false);
-        btnRow->addWidget(data->btnStart); btnRow->addWidget(data->btnStop); btnRow->addStretch();
-        form->addRow(tr("操作:"), [&]{ auto *w=new QWidget(); w->setLayout(btnRow); return w; }());
-
-        connect(data->btnStart, &QPushButton::clicked, this, [this,data]{ startInputTab(data); });
-        connect(data->btnStop,  &QPushButton::clicked, this, [this,data]{ stopInputTab(data); });
-
-        root->addWidget(createCard(tr("RDM 参数"), body), 0, 0);
-    }
-
-    // === 实时面板 ===
-    {
-        auto *body = new QWidget();
-        auto *form = new QFormLayout(body);
-        form->setContentsMargins(0,0,0,0); form->setSpacing(6); form->setLabelAlignment(Qt::AlignRight);
-
-        data->lblStatus = new QLabel(tr("未启动")); data->lblStatus->setProperty("role","badge"); data->lblStatus->setProperty("badge","warn");
-        form->addRow(createValLabel(tr("状态:")), data->lblStatus);
-
-        auto *c1 = new QHBoxLayout(); data->lblFrameCount = createValNumber(tr("0"),18);
-        c1->addWidget(data->lblFrameCount); c1->addStretch();
-        form->addRow(createValLabel(tr("RDM 包数:")), [&]{ auto *w=new QWidget(); w->setLayout(c1); return w; }());
-
-        data->lblExtra = createValNumber(tr("0"), 16);
-        form->addRow(createValLabel(tr("同时 DMX 包:")), data->lblExtra);
-
-        auto *c2 = new QHBoxLayout(); data->lblUniverse = createValNumber(tr("--"),16);
-        c2->addWidget(data->lblUniverse); c2->addStretch();
-        form->addRow(createValLabel(tr("最近 OpCode:")), [&]{ auto *w=new QWidget(); w->setLayout(c2); return w; }());
-
-        auto *c3 = new QHBoxLayout(); data->lblTs = createValNumber(tr("--"),14);
-        c3->addWidget(data->lblTs); c3->addStretch();
-        form->addRow(createValLabel(tr("最近包大小:")), [&]{ auto *w=new QWidget(); w->setLayout(c3); return w; }());
-
-        data->lblDataHex = new QLabel(tr("--"));
-        data->lblDataHex->setStyleSheet("font-family: Consolas, monospace; color: #4fc3f7; font-size: 11px;");
-        data->lblDataHex->setWordWrap(true);
-        form->addRow(createValLabel(tr("RDM 数据 HEX:")), data->lblDataHex);
-
-        root->addWidget(createCard(tr("实时数据"), body), 0, 1);
-
-        // === 数据监视卡片 (512 通道, 跨整行) ===
-        auto *dataCard = createCard(tr("输入数据监视 (512 CH)"),
-                                    createChannelPanel(&data->lblChanInfo, &data->bars, page));
-        dataCard->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-        root->addWidget(dataCard, 1, 0, 1, 2);
-
-    }
-
-    // === OpCode 统计表 ===
-    {
-        auto *body = new QWidget();
-        auto *v = new QVBoxLayout(body); v->setContentsMargins(0,0,0,0);
-        data->tblUniverses = new QTableWidget(body);
-        data->tblUniverses->setColumnCount(3);
-        data->tblUniverses->setHorizontalHeaderLabels({tr("OpCode"), tr("说明"), tr("包数")});
-        data->tblUniverses->horizontalHeader()->setStretchLastSection(true);
-        data->tblUniverses->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        data->tblUniverses->setSelectionBehavior(QAbstractItemView::SelectRows);
-        v->addWidget(data->tblUniverses);
-        auto *peakCard = createCard(tr("Art-Net OpCode 分布"), body);
-        peakCard->setMinimumHeight(90);
-        peakCard->setMaximumHeight(90);
-        root->addWidget(peakCard, 2, 0, 1, 2);
     }
 
     root->setColumnStretch(0,1); root->setColumnStretch(1,1);
@@ -6943,6 +8404,7 @@ QWidget *ArtNetRecorderMainWindow::buildInputTabArtRecFile(ProtocolInputTab *dat
         connect(data->btnStart, &QPushButton::clicked, this, [this,data]{ startInputTab(data); });
         connect(data->btnStop,  &QPushButton::clicked, this, [this,data]{ stopInputTab(data); });
 
+        addRecSourceRadio(data, form);   // 参数卡顶部: "录制输入源"单选钮 (选择入口)
         root->addWidget(createCard(tr("ArtRec File 重演参数"), body), 0, 0);
     }
 
@@ -6971,21 +8433,6 @@ QWidget *ArtNetRecorderMainWindow::buildInputTabArtRecFile(ProtocolInputTab *dat
     dataCard->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     root->addWidget(dataCard, 1, 0, 1, 2);
 
-
-    // Universe 表
-    auto *tblBody = new QWidget();
-    auto *tv = new QVBoxLayout(tblBody); tv->setContentsMargins(0,0,0,0);
-    data->tblUniverses = new QTableWidget(tblBody);
-    data->tblUniverses->setColumnCount(3);
-    data->tblUniverses->setHorizontalHeaderLabels({tr("Universe"), tr("文件内帧数"), tr("通道峰值 CH0-15")});
-    data->tblUniverses->horizontalHeader()->setStretchLastSection(true);
-    data->tblUniverses->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    tv->addWidget(data->tblUniverses);
-    auto *peakCard = createCard(tr("文件内 Universe 分布"), tblBody);
-    peakCard->setMinimumHeight(90);
-        peakCard->setMaximumHeight(90);
-    root->addWidget(peakCard, 2, 0, 1, 2);
-
     root->setColumnStretch(0,1); root->setColumnStretch(1,1);
     root->setRowStretch(0,0); root->setRowStretch(1,1);
     return page;
@@ -6994,81 +8441,6 @@ QWidget *ArtNetRecorderMainWindow::buildInputTabArtRecFile(ProtocolInputTab *dat
 // --- 输入 tab 启动/停止 ---
 void ArtNetRecorderMainWindow::startInputTab(ProtocolInputTab *tab) {
     if (tab->source) { stopInputTab(tab); }
-    if (m_rdmReceiver) { m_rdmReceiver->stop(); m_rdmReceiver->deleteLater(); m_rdmReceiver = nullptr; }
-
-    // ===== RDM 输入: 生产 ArtNetReceiver (ArtRDM 0x6000) =====
-    if (tab->key == "rdm") {
-        m_rdmReceiver = new ArtNetReceiver(this);
-        connect(m_rdmReceiver, &ArtNetReceiver::rdmFrameReceived, this, [this,tab](const QByteArray &rdm){
-            tab->frameCount++;
-            tab->lblFrameCount->setText(QString::number(tab->frameCount));
-            int take = qMin<int>(32, rdm.size());
-            QString hex;
-            const auto *d = reinterpret_cast<const uchar*>(rdm.constData());
-            for (int i = 0; i < take; ++i) hex += QString("%1 ").arg(d[i], 2, 16, QChar('0')).toUpper();
-            tab->lblDataHex->setText(hex.trimmed());
-        });
-        connect(m_rdmReceiver, &ArtNetReceiver::dmxFrameReceived, this, [this,tab](const ArtNetDmxFrame &){
-            tab->dmxCount++;
-            tab->lblExtra->setText(QString::number(tab->dmxCount));
-        });
-        connect(m_rdmReceiver, &ArtNetReceiver::rawPacketReceived, this, [this,tab](quint16 op, const QByteArray &pkt){
-            tab->otherCount++;
-            tab->lblUniverse->setText(QString("0x%1").arg(op, 4, 16, QChar('0')).toUpper());
-            tab->lblTs->setText(QString("%1 B").arg(pkt.size()));
-
-            if ((tab->otherCount % 20) == 0 && tab->tblUniverses) {
-                auto *tbl = tab->tblUniverses;
-                QString key = QString("0x%1").arg(op, 4, 16, QChar('0')).toUpper();
-                QString desc;
-                switch (op) {
-                    case 0x5000: desc = "ArtDMX"; break;
-                    case 0x6000: desc = "ArtRDM"; break;
-                    case 0x6100: desc = "ArtRDMSub"; break;
-                    case 0x2000: desc = "ArtPoll"; break;
-                    case 0x2100: desc = "ArtPollReply"; break;
-                    case 0x8000: desc = "ArtSync"; break;
-                    case 0x9700: desc = "ArtTodRequest"; break;
-                    default: desc = "其他"; break;
-                }
-                int row = -1;
-                for (int r = 0; r < tbl->rowCount(); ++r) {
-                    auto *it = tbl->item(r, 0);
-                    if (it && it->text() == key) { row = r; break; }
-                }
-                if (row < 0) {
-                    row = tbl->rowCount();
-                    tbl->insertRow(row);
-                    tbl->setItem(row, 0, new QTableWidgetItem(key));
-                    tbl->setItem(row, 1, new QTableWidgetItem(desc));
-                    tbl->setItem(row, 2, new QTableWidgetItem("1"));
-                } else {
-                    int cur = tbl->item(row, 2)->text().toInt();
-                    tbl->item(row, 2)->setText(QString::number(cur + 20));
-                }
-            }
-        });
-        connect(m_rdmReceiver, &ArtNetReceiver::statusChanged, this, [this,tab](const QString &s){
-            onInputTabStatusChanged(tab, s);
-        });
-
-        quint16 port = tab->spinPort ? quint16(tab->spinPort->value()) : ArtNet::DEFAULT_PORT;
-        QString bindAddr = tab->editBindAddr ? tab->editBindAddr->text() : "0.0.0.0";
-        if (!m_rdmReceiver->start(port, bindAddr)) {
-            tab->lblStatus->setText(tr("启动失败"));
-            tab->lblStatus->setProperty("badge","error"); tab->lblStatus->style()->unpolish(tab->lblStatus); tab->lblStatus->style()->polish(tab->lblStatus);
-            logError(tr("RDM 接收启动失败: %1").arg(m_rdmReceiver->lastError()));
-            m_rdmReceiver->deleteLater(); m_rdmReceiver = nullptr;
-            return;
-        }
-        tab->frameCount = tab->dmxCount = tab->otherCount = 0;
-        tab->lblFrameCount->setText("0"); tab->lblExtra->setText("0");
-        tab->btnStart->setEnabled(false); tab->btnStop->setEnabled(true);
-        tab->lblStatus->setText(tr("运行中"));
-        tab->lblStatus->setProperty("badge","ok"); tab->lblStatus->style()->unpolish(tab->lblStatus); tab->lblStatus->style()->polish(tab->lblStatus);
-        logSuccess(tr("RDM 接收已启动 — Art-Net :%1").arg(port));
-        return;
-    }
 
     // ===== 其他协议: ProtocolFactory / 内嵌 sACN =====
     if (tab->key == "sacn")
@@ -7096,6 +8468,10 @@ void ArtNetRecorderMainWindow::startInputTab(ProtocolInputTab *tab) {
     connect(tab->source, &IProtocolSource::frameReceived, this, [this,tab](const LightFrame &f){
         onInputTabFrameReceived(tab, f);
     });
+    // 仪表盘"输入源"卡桥接: 选定外部源帧 → 转发取样缓存 + 引擎外部输入注入
+    connect(tab->source, &IProtocolSource::frameReceived, this, [this,tab](const LightFrame &f){
+        onInputSourceFrame(tab->type, f);
+    });
     connect(tab->source, &IProtocolSource::statusChanged, this, [this,tab](const QString &s){
         onInputTabStatusChanged(tab, s);
     });
@@ -7116,21 +8492,11 @@ void ArtNetRecorderMainWindow::startInputTab(ProtocolInputTab *tab) {
     tab->lblStatus->setText(tr("运行中"));
     tab->lblStatus->setProperty("badge","ok"); tab->lblStatus->style()->unpolish(tab->lblStatus); tab->lblStatus->style()->polish(tab->lblStatus);
     logSuccess(tr("%1 Source 已启动").arg(protocolTypeToString(tab->type)));
+    applyInputSourceSelection();   // 运行态变化 → 按选择规则重算各 tab 启动按钮可用性
+    refreshInputSourceStatus();
 }
 
 void ArtNetRecorderMainWindow::stopInputTab(ProtocolInputTab *tab) {
-    if (tab->key == "rdm") {
-        if (m_rdmReceiver) {
-            m_rdmReceiver->stop();
-            m_rdmReceiver->deleteLater();
-            m_rdmReceiver = nullptr;
-        }
-        tab->btnStart->setEnabled(true); tab->btnStop->setEnabled(false);
-        tab->lblStatus->setText(tr("已停止"));
-        tab->lblStatus->setProperty("badge","idle"); tab->lblStatus->style()->unpolish(tab->lblStatus); tab->lblStatus->style()->polish(tab->lblStatus);
-        logInfo(tr("RDM 接收已停止 — RDM %1 包, DMX %2 包").arg(tab->frameCount).arg(tab->dmxCount));
-        return;
-    }
     if (!tab->source) return;
     tab->source->stop();
     tab->source->deleteLater();
@@ -7139,10 +8505,45 @@ void ArtNetRecorderMainWindow::stopInputTab(ProtocolInputTab *tab) {
     tab->lblStatus->setText(tr("已停止"));
     tab->lblStatus->setProperty("badge","idle"); tab->lblStatus->style()->unpolish(tab->lblStatus); tab->lblStatus->style()->polish(tab->lblStatus);
     logInfo(tr("%1 Source 已停止 — 共接收 %2 帧").arg(protocolTypeToString(tab->type)).arg(tab->frameCount));
+    applyInputSourceSelection();   // 本源 btnStart 恢复受选择规则约束 (非选定源保持禁用)
+    refreshInputSourceStatus();
 }
 
 // --- 输入 tab 槽函数 (实时数据驱动) ---
 void ArtNetRecorderMainWindow::onInputTabFrameReceived(ProtocolInputTab *tab, const LightFrame &frame) {
+    // 文件重演发送: 重演进行中的 ArtRecFile 帧按"重演输出/域过滤"发往所选输出协议
+    // (与录制输入源选择无关; 内建时钟模式与时间源模式共用此路径)
+    if (tab->type == ProtocolType::ArtRecFile && (m_replayExtActive || m_replayBuiltinActive)
+        && (m_replayUniFilter.isEmpty() || m_replayUniFilter.contains(frame.universe))) {
+      if (m_replayOutTab && m_replayOutTab->sink && m_replayOutTab->sink->sendFrame(frame)) {
+            noteOutputSentFrame(m_replayOutTab, frame.universe, frame.dmxData);
+            // 输出数据页实时显示: 已发帧计数 + 通道电平柱 (与"测试发送"同显示, 此前只刷新仪表盘卡)
+            m_replayOutTab->sentCount++;
+            if (m_replayOutTab->lblSentCount)
+                m_replayOutTab->lblSentCount->setText(QString::number(m_replayOutTab->sentCount));
+            if (m_replayOutTab->bars) m_replayOutTab->bars->setData(frame.dmxData);
+            // 通道信息行 (域/子网/Universe/帧率/总帧/时间码) — 与"测试发送"同显示
+            const double rFps = m_replayExtActive
+                ? double((m_clock && m_clock->isRunning()) ? m_clock->frameRate() : m_replayClockFps)
+                : (tab->fps > 0.05 ? tab->fps : 30.0);
+            updateChannelPanel(m_replayOutTab->lblChanInfo, frame.universe, rFps,
+                               m_replayOutTab->sentCount, frame.timestampUs);
+            // 仪表盘输出源卡"转发计数": 重演输出 = 当前选定输出源时回显
+            if (m_lblFwdSent && selectedOutputSource() == m_replayOutTab->type)
+                m_lblFwdSent->setText(tr("已转发 %1 包").arg(m_replayOutTab->sentCount));
+      }
+      // "实时数据输出"选项: 播放帧按域写入"实时输出"页 (与重演输出发送无关, 受域过滤约束)
+      if (m_chkReplayLiveOut && m_chkReplayLiveOut->isChecked())
+          feedLiveUniverse(false, frame.universe, frame.dmxData, frame.timestampUs);
+      // "实时输入数据"选项: 勾选后重演文件当作实时输入源, 帧同时写入"实时输入"页
+      if (m_chkReplayLiveIn && m_chkReplayLiveIn->isChecked())
+          feedLiveUniverse(true, frame.universe, frame.dmxData, frame.timestampUs);
+    }
+    // 重演时间码/帧号跟踪 (两模式共用: 内建=文件原始时码, 时间源模式=驱动时钟时码)
+    if (tab->type == ProtocolType::ArtRecFile && (m_replayExtActive || m_replayBuiltinActive)) {
+        m_replayTsUs     = frame.timestampUs;
+        m_replayFrameIdx = frame.sequence;
+    }
     // sACN 专属: 优先级过滤 + 来源 CID 显示
     bool isSacn = (tab->key == "sacn");
     SacnSourceImpl *sacnImpl = isSacn ? static_cast<SacnSourceImpl*>(tab->source) : nullptr;
@@ -7189,42 +8590,10 @@ void ArtNetRecorderMainWindow::onInputTabFrameReceived(ProtocolInputTab *tab, co
                        frame.timestampUs - tab->firstTsUs);
 
     // 同步到"实时输入"独立页 (按域缓存, 可在页面上切换域)
-    feedLiveUniverse(true, frame.universe, frame.dmxData, frame.timestampUs);
-
-    // Universe 峰值表更新 (每秒最多更新一次表格, 降低刷新开销)
-    auto &peak = tab->universePeaks[frame.universe];
-    if (peak.size() < 512) peak.resize(512);
-    for (int i = 0; i < frame.dmxData.size() && i < 512; ++i) {
-        if (uchar(frame.dmxData[i]) > peak[i]) peak[i] = uchar(frame.dmxData[i]);
-    }
-
-    // 每 30 帧刷一次表
-    if (tab->frameCount % 30 == 0) {
-        auto *tbl = tab->tblUniverses;
-        if (tbl) {
-            // 先查是否已有此行
-            int row = -1;
-            for (int r = 0; r < tbl->rowCount(); ++r) {
-                auto *it = tbl->item(r, 0);
-                if (it && it->text() == QString("0x%1").arg(quint16(frame.universe), 0, 16)) { row = r; break; }
-            }
-            if (row < 0) {
-                row = tbl->rowCount();
-                tbl->insertRow(row);
-                tbl->setItem(row, 0, new QTableWidgetItem(QString("0x%1").arg(quint16(frame.universe), 0, 16)));
-                tbl->setItem(row, 1, new QTableWidgetItem("1"));
-            } else {
-                int cur = tbl->item(row, 1)->text().toInt();
-                tbl->item(row, 1)->setText(QString::number(cur + 30));
-            }
-            // 通道峰值 CH0-7 / CH8-15
-            QString h1, h2;
-            for (int i = 0; i < 8; ++i)  h1 += QString("%1 ").arg(peak[i], 3).rightJustified(3);
-            for (int i = 8; i < 16; ++i) h2 += QString("%1 ").arg(peak[i], 3).rightJustified(3);
-            tbl->setItem(row, 2, new QTableWidgetItem(h1.trimmed()));
-            tbl->setItem(row, 3, new QTableWidgetItem(h2.trimmed()));
-        }
-    }
+    // 例外: 重演进行中的 ArtRecFile tab 帧是"重演播放数据"(属输出方向, 已由重演钩子
+    // 写入实时输出页), 不应计为实时输入, 否则导航"实时输入 ● 有数据"被重演误点亮
+    if (!(tab->type == ProtocolType::ArtRecFile && (m_replayExtActive || m_replayBuiltinActive)))
+        feedLiveUniverse(true, frame.universe, frame.dmxData, frame.timestampUs);
 }
 void ArtNetRecorderMainWindow::onInputTabStatusChanged(ProtocolInputTab *tab, const QString &s) {
     logInfo(tr("[%1] %2").arg(protocolTypeToString(tab->type), s));
@@ -7250,6 +8619,32 @@ QWidget *ArtNetRecorderMainWindow::buildPageOutputData() {
     hint->setWordWrap(true);
     root->addWidget(hint);
 
+    // 显式"无输出 (仅录制)"选项: 与 4 个 tab 卡片顶部"转发输出源"单选钮同组互斥
+    // (id=-1, 组内恒有选中; 取消 tab 选择自动回落本项), 默认勾选 = 只录制不转发
+    {
+        auto *noOutRow = new QWidget(page);
+        auto *h = new QHBoxLayout(noOutRow);
+        h->setContentsMargins(2, 0, 2, 0); h->setSpacing(8);
+        auto *lbl = new QLabel(tr("录制转发目标:"), noOutRow);
+        lbl->setStyleSheet("color: #4b6584; font-size: 11px;");
+        if (!m_grpOutputSel) {
+            m_grpOutputSel = new QButtonGroup(this);
+            m_grpOutputSel->setExclusive(false);   // 手动管理互斥
+        }
+        m_rbNoOutput = new QRadioButton(tr("无输出 (仅录制)"), noOutRow);
+        m_rbNoOutput->setAutoExclusive(false);
+        m_rbNoOutput->setToolTip(
+            tr("选中后: 录制只写文件, 不向任何输出源转发;\n"
+               "各 tab 的\"转发输出源\"与启动按钮全部可用 (手动启动输出仅用于测试, 与录制无关);\n"
+               "选中某 tab 的\"转发输出源\"会自动取消本项; 再点取消 tab 选择会自动回到本项"));
+        m_grpOutputSel->addButton(m_rbNoOutput, -1);
+        connect(m_rbNoOutput, &QRadioButton::clicked,
+                this, &ArtNetRecorderMainWindow::onNoOutputRadioClicked);
+        m_rbNoOutput->setChecked(true);   // 默认态: 无保存选择 = 无输出 (loadUiConfig 可覆盖)
+        h->addWidget(lbl); h->addWidget(m_rbNoOutput); h->addStretch();
+        root->addWidget(noOutRow);
+    }
+
     m_outputTabs = new QTabWidget(page);
     m_outputTabs->setDocumentMode(true);
 
@@ -7257,13 +8652,11 @@ QWidget *ArtNetRecorderMainWindow::buildPageOutputData() {
     auto *npu    = new ProtocolOutputTab{ProtocolType::Npu};
     auto *dmx    = new ProtocolOutputTab{ProtocolType::Dmx512};
     auto *sacn   = new ProtocolOutputTab{ProtocolType::Sacn};
-    auto *rdm    = new ProtocolOutputTab{ProtocolType::ArtNet};  // RDM 走 Art-Net
 
     artnet->key = "artnet";
     npu->key    = "npu";
     dmx->key    = "dmx512";
     sacn->key   = "sacn";
-    rdm->key    = "rdm";
 
     m_outputTabsData[ProtocolType::ArtNet] = artnet;
     m_outputTabsData[ProtocolType::Npu]    = npu;
@@ -7274,7 +8667,6 @@ QWidget *ArtNetRecorderMainWindow::buildPageOutputData() {
     m_outputTabs->addTab(buildOutputTabNpu(npu),        tr("🟠  MA NPU (目标 IP:9999)"));
     m_outputTabs->addTab(buildOutputTabDmx512(dmx),     tr("🔌  DMX512 (COM 口)"));
     m_outputTabs->addTab(buildOutputTabSacn(sacn),      tr("🟣  sACN / E1.31 (UDP 5568)"));
-    m_outputTabs->addTab(buildOutputTabRdm(rdm),        tr("🔵  RDM (ArtRDM 0x6000)"));
 
     root->addWidget(m_outputTabs, 1);
     return page;
@@ -7298,6 +8690,24 @@ QWidget *ArtNetRecorderMainWindow::buildOutputTabArtNet(ProtocolOutputTab *data)
         auto *btnAdd = new QPushButton(tr("+ 添加目标")); btnAdd->setProperty("action","icon");
         targetRow->addWidget(btnAdd); targetRow->addStretch();
         form->addRow(tr("目标:"), [&]{ auto *w=new QWidget(); w->setLayout(targetRow); return w; }());
+        // "+ 添加目标": 读取当前"目标 IP/端口"→ 校验/去重 → 追加到多目标列表与表格
+        connect(btnAdd, &QPushButton::clicked, this, [this, data]{
+            const QString ip = data->editRemoteAddr ? data->editRemoteAddr->text().trimmed() : QString();
+            QHostAddress addr;
+            if (ip.isEmpty() || !addr.setAddress(ip)) {
+                logWarn(tr("目标 IP 无效, 未添加: %1").arg(ip));
+                return;
+            }
+            const int port = data->spinRemotePort ? data->spinRemotePort->value() : 6454;
+            for (const auto &tp : data->targets)
+                if (tp.first == ip && tp.second == port) {
+                    logWarn(tr("目标已存在: %1:%2").arg(ip).arg(port));
+                    return;
+                }
+            data->targets.append(qMakePair(ip, port));
+            appendArtNetTargetRow(data, data->targets.size() - 1);
+            logSuccess(tr("已添加转发目标 %1:%2 (共 %3 个)").arg(ip).arg(port).arg(data->targets.size()));
+        });
 
         form->addRow(tr("目标 IP:"), data->editRemoteAddr);
         form->addRow(tr("目标端口:"), data->spinRemotePort);
@@ -7312,6 +8722,8 @@ QWidget *ArtNetRecorderMainWindow::buildOutputTabArtNet(ProtocolOutputTab *data)
         connect(data->btnStart, &QPushButton::clicked, this, [this,data]{ startOutputTab(data); });
         connect(data->btnStop,  &QPushButton::clicked, this, [this,data]{ stopOutputTab(data); });
 
+        addOutputBlackoutRow(data, form);  // 参数卡: "黑场"按钮 (全通道置 0)
+        addFwdSourceRadio(data, form);   // 参数卡顶部: "转发输出源"单选钮 (选择入口)
         root->addWidget(createCard(tr("ArtNet 输出目标"), body), 0, 0);
     }
 
@@ -7342,6 +8754,7 @@ QWidget *ArtNetRecorderMainWindow::buildOutputTabArtNet(ProtocolOutputTab *data)
             LightFrame f; f.universe = 0; f.sourceProtocol = ProtocolType::ArtNet;
             f.dmxData = QByteArray(512, 0); f.timestampUs = QDateTime::currentMSecsSinceEpoch() * 1000;
             data->sink->sendFrame(f);
+            noteOutputSentFrame(data, f.universe, f.dmxData);
             if (data->bars) data->bars->setData(f.dmxData);
             updateChannelPanel(data->lblChanInfo,
                                quint16(data->spinUniverse ? data->spinUniverse->value() : f.universe),
@@ -7356,6 +8769,7 @@ QWidget *ArtNetRecorderMainWindow::buildOutputTabArtNet(ProtocolOutputTab *data)
             LightFrame f; f.universe = 0; f.sourceProtocol = ProtocolType::ArtNet;
             f.dmxData = QByteArray(512, 0xFF); f.timestampUs = QDateTime::currentMSecsSinceEpoch() * 1000;
             data->sink->sendFrame(f);
+            noteOutputSentFrame(data, f.universe, f.dmxData);
             if (data->bars) data->bars->setData(f.dmxData);
             updateChannelPanel(data->lblChanInfo,
                                quint16(data->spinUniverse ? data->spinUniverse->value() : f.universe),
@@ -7377,15 +8791,37 @@ QWidget *ArtNetRecorderMainWindow::buildOutputTabArtNet(ProtocolOutputTab *data)
 
     }
 
-    // 目标列表 (ArtNetSink 特有多目标管理)
+    // 目标列表 (多目标转发: 录制时映射为引擎 cfg.outputTargets 逐目标发送;
+    // 列表为空则回落上方"目标 IP/端口"单目标 UI 层转发)
     {
         auto *body = new QWidget();
-        auto *v = new QVBoxLayout(body); v->setContentsMargins(0,0,0,0);
+        auto *v = new QVBoxLayout(body); v->setContentsMargins(0,0,0,0); v->setSpacing(6);
         auto *tbl = new QTableWidget(body);
         tbl->setColumnCount(3); tbl->setHorizontalHeaderLabels({tr("#"), tr("IP:端口"), tr("已发送")});
         tbl->horizontalHeader()->setStretchLastSection(true); tbl->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        tbl->setSelectionBehavior(QAbstractItemView::SelectRows);
+        tbl->verticalHeader()->setVisible(false);
+        tbl->horizontalHeader()->setToolTip(tr("录制多目标转发由引擎统一发送, 引擎仅提供总发包数,\n"
+                                               "各目标行显示同一总数 (非分目标计数)"));
+        data->tblTargets = tbl;
         v->addWidget(tbl);
-        root->addWidget(createCard(tr("目标列表"), body), 1, 0, 1, 2);
+        auto *btnRemove = new QPushButton(tr("− 移除选中")); btnRemove->setProperty("action","icon");
+        connect(btnRemove, &QPushButton::clicked, this, [this, data]{
+            if (!data->tblTargets) return;
+            const int row = data->tblTargets->currentRow();
+            if (row < 0 || row >= data->targets.size()) {
+                logWarn(tr("请先在目标列表中选中要移除的行"));
+                return;
+            }
+            const QString removed = QString("%1:%2").arg(data->targets[row].first).arg(data->targets[row].second);
+            data->targets.removeAt(row);
+            data->tblTargets->removeRow(row);
+            for (int i = 0; i < data->targets.size(); ++i)   // 重排 "#" 序号列
+                if (auto *it = data->tblTargets->item(i, 0)) it->setText(QString("#%1").arg(i + 1));
+            logInfo(tr("已移除转发目标 %1 (剩 %2 个)").arg(removed).arg(data->targets.size()));
+        });
+        v->addWidget(btnRemove);
+        root->addWidget(createCard(tr("目标列表 (录制多目标转发)"), body), 1, 0, 1, 2);
     }
 
     root->setColumnStretch(0,1); root->setColumnStretch(1,1);
@@ -7415,6 +8851,8 @@ QWidget *ArtNetRecorderMainWindow::buildOutputTabNpu(ProtocolOutputTab *data) {
         form->addRow(tr("操作:"), [&]{ auto *w=new QWidget(); w->setLayout(btnRow); return w; }());
         connect(data->btnStart, &QPushButton::clicked, this, [this,data]{ startOutputTab(data); });
         connect(data->btnStop,  &QPushButton::clicked, this, [this,data]{ stopOutputTab(data); });
+        addOutputBlackoutRow(data, form);  // 参数卡: "黑场"按钮 (全通道置 0)
+        addFwdSourceRadio(data, form);   // 参数卡顶部: "转发输出源"单选钮 (选择入口)
         root->addWidget(createCard(tr("MA NPU 输出目标"), body), 0, 0);
     }
     {
@@ -7439,6 +8877,7 @@ QWidget *ArtNetRecorderMainWindow::buildOutputTabNpu(ProtocolOutputTab *data) {
             LightFrame f; f.universe = 0; f.sourceProtocol = ProtocolType::Npu;
             f.dmxData = QByteArray(512, 0x80); f.timestampUs = QDateTime::currentMSecsSinceEpoch()*1000;
             data->sink->sendFrame(f);
+            noteOutputSentFrame(data, f.universe, f.dmxData);
             if (data->bars) data->bars->setData(f.dmxData);
             updateChannelPanel(data->lblChanInfo,
                                quint16(data->spinUniverse ? data->spinUniverse->value() : f.universe),
@@ -7458,18 +8897,174 @@ QWidget *ArtNetRecorderMainWindow::buildOutputTabNpu(ProtocolOutputTab *data) {
         root->setRowStretch(2, 1);
 
     }
-    {
-        auto *body = new QWidget();
-        auto *v = new QVBoxLayout(body); v->setContentsMargins(0,0,0,0);
-        auto *tbl = new QTableWidget(body);
-        tbl->setColumnCount(3); tbl->setHorizontalHeaderLabels({tr("#"), tr("IP:端口"), tr("已发送")});
-        tbl->horizontalHeader()->setStretchLastSection(true); tbl->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        v->addWidget(tbl);
-        root->addWidget(createCard(tr("目标列表"), body), 1, 0, 1, 2);
-    }
+    // NPU 多目标列表死 UI 已删除: NPU 转发维持单目标 (上方"目标 IP/端口"),
+    // 多目标转发目前仅 Art-Net tab 支持 (映射引擎 cfg.outputTargets)
+    // (注意: 不要给空 row1 设 stretch, 否则卡间出现空白带 — 数据监视卡自带 row2 stretch)
     root->setColumnStretch(0,1); root->setColumnStretch(1,1);
-    root->setRowStretch(0,0); root->setRowStretch(1,1);
     return page;
+}
+
+// ============================================================
+// DMX512 输出 tab: 多串口行 (域段分割, 每 COM 口 1 个 Universe)
+// ============================================================
+
+// 跨行去重: 任一行 combo 当前选中的串口名, 在其它行 combo 中置灰禁用 (自己那项保持可用)
+// (QComboBox 默认模型为 QStandardItemModel, 经 item flags 禁用; 手输文本不受项禁用影响,
+//  启动时由 startOutputTab usedPorts 兜底校验)
+void ArtNetRecorderMainWindow::refreshDmxPortDupes(ProtocolOutputTab *tab) {
+    if (!tab) return;
+    const int n = tab->dmxPortCombos.size();
+    QStringList keys;   // 各行当前文本 (大写归一, 空=未选)
+    for (int i = 0; i < n; ++i) {
+        QComboBox *c = tab->dmxPortCombos.value(i);
+        keys << (c ? c->currentText().trimmed().toUpper() : QString());
+    }
+    for (int i = 0; i < n; ++i) {
+        QComboBox *c = tab->dmxPortCombos.value(i);
+        auto *sim = c ? qobject_cast<QStandardItemModel *>(c->model()) : nullptr;
+        if (!sim) continue;
+        for (int row = 0; row < c->count(); ++row) {
+            QStandardItem *item = sim->item(row);
+            if (!item) continue;
+            const QString port = c->itemText(row).trimmed().toUpper();
+            bool takenByOther = false;
+            if (!port.isEmpty()) {
+                for (int j = 0; j < n; ++j) {
+                    if (j != i && keys.at(j) == port) { takenByOther = true; break; }
+                }
+            }
+            Qt::ItemFlags f = item->flags();
+            if (takenByOther) f &= ~Qt::ItemIsEnabled;
+            else              f |= Qt::ItemIsEnabled;
+            item->setFlags(f);
+        }
+        // 已选中的自己那项保持可用 (即使与其它行文本重复)
+        const int cur = c->currentIndex();
+        if (cur >= 0 && sim->item(cur))
+            sim->item(cur)->setFlags(sim->item(cur)->flags() | Qt::ItemIsEnabled);
+    }
+}
+
+// 按 spinDmxCount 增删输出行: 新增行默认 使能=勾选 / 域编号=行序号 (0 起);
+// 减少行仅移除尾部, 已有行控件与已填值原样保留
+void ArtNetRecorderMainWindow::rebuildDmxPortRows(ProtocolOutputTab *tab) {
+    if (!tab || !tab->dmxRowsHost) return;
+    auto *lay = qobject_cast<QVBoxLayout *>(tab->dmxRowsHost->layout());
+    if (!lay) return;
+    const int want = tab->spinDmxCount ? tab->spinDmxCount->value() : 1;
+
+    while (tab->dmxEnables.size() > want) {
+        QWidget *rowW = tab->dmxEnables.takeLast()->parentWidget();
+        tab->dmxPortCombos.takeLast();
+        tab->dmxUniverseSpins.takeLast();
+        if (rowW) { lay->removeWidget(rowW); delete rowW; }
+    }
+    for (int i = tab->dmxEnables.size(); i < want; ++i) {
+        auto *rowW = new QWidget(tab->dmxRowsHost);
+        auto *h = new QHBoxLayout(rowW);
+        h->setContentsMargins(0, 0, 0, 0); h->setSpacing(6);
+
+        auto *chk = new QCheckBox(tr("使能"), rowW);
+        chk->setChecked(true);
+        chk->setToolTip(tr("dmx512 输出使能开关: 勾选后该行串口参与启动与数据路由"));
+
+        auto *cmb = new QComboBox(rowW);
+        cmb->setEditable(true);
+        cmb->setInsertPolicy(QComboBox::NoInsert);   // 手输文本不入列表, 避免污染去重
+        auto *completer = new QCompleter(cmb->model(), cmb);
+        completer->setFilterMode(Qt::MatchContains); // 输入过滤: 包含即匹配 (如输 "3" 匹配 "COM3")
+        completer->setCaseSensitivity(Qt::CaseInsensitive);
+        completer->setCompletionMode(QCompleter::PopupCompletion);
+        cmb->setCompleter(completer);
+        const auto ports = QSerialPortInfo::availablePorts();
+        for (const QSerialPortInfo &pi : ports)
+            cmb->addItem(pi.portName(), pi.portName());
+        if (cmb->count() == 0)
+            cmb->addItem(tr("(无可用串口)"), QString());
+        cmb->setMinimumWidth(110);
+
+        auto *uni = new QSpinBox(rowW);
+        uni->setRange(0, 65535);
+        uni->setValue(i);   // 默认域编号 = 行序号 (0 起)
+        uni->setPrefix(tr("u"));
+        uni->setMaximumWidth(90);
+        uni->setToolTip(tr("该行输出的 Universe (域段分割): 录制转发帧 universe==此值 → 只发到本行串口"));
+
+        h->addWidget(chk);
+        h->addWidget(cmb, 1);
+        h->addWidget(new QLabel(tr("域:"), rowW));
+        h->addWidget(uni);
+
+        lay->addWidget(rowW);
+        tab->dmxEnables.append(chk);
+        tab->dmxPortCombos.append(cmb);
+        tab->dmxUniverseSpins.append(uni);
+
+        connect(chk, &QCheckBox::toggled, this, [this, tab]{ saveUiConfig(); });
+        connect(cmb, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [this, tab]{ refreshDmxPortDupes(tab); saveUiConfig(); });
+        // 手输文本提交 (回车/失焦): Qt5.15 QComboBox 无 editingFinished, 经内部 QLineEdit
+        if (QLineEdit *le = cmb->findChild<QLineEdit *>())
+            connect(le, &QLineEdit::editingFinished, this,
+                    [this, tab]{ refreshDmxPortDupes(tab); saveUiConfig(); });
+        connect(uni, QOverload<int>::of(&QSpinBox::valueChanged), this,
+                [this, tab]{ saveUiConfig(); });
+    }
+    refreshDmxPortDupes(tab);
+}
+
+// 多串口行摘要 "COM3→u0 COM4→u1" (仅启用+端口非空行; 非 dmx512 tab 返回空串)
+QString ArtNetRecorderMainWindow::dmxOutputSummary(const ProtocolOutputTab *tab) const {
+    if (!tab || tab->key != "dmx512") return QString();
+    QStringList parts;
+    for (int i = 0; i < tab->dmxPortCombos.size(); ++i) {
+        const QCheckBox *chk = tab->dmxEnables.value(i);
+        const QComboBox *cmb = tab->dmxPortCombos.at(i);
+        if (!cmb || (chk && !chk->isChecked())) continue;
+        QString port = cmb->currentData().toString();
+        if (port.trimmed().isEmpty()) port = cmb->currentText().trimmed();
+        if (port.isEmpty()) continue;
+        const QSpinBox *uni = tab->dmxUniverseSpins.value(i);
+        parts << QString("%1→u%2").arg(port).arg(uni ? uni->value() : i);
+    }
+    return parts.join(' ');
+}
+
+// 输出 tab 参数卡通用: "黑场"按钮行 (Art-Net / DMX512 / sACN / NPU 四类输出均接入)
+void ArtNetRecorderMainWindow::addOutputBlackoutRow(ProtocolOutputTab *data, QFormLayout *form) {
+    auto *btnBlackout = new QPushButton(tr("⬛ 黑场 (全通道置 0)")); btnBlackout->setProperty("action","icon");
+    btnBlackout->setToolTip(tr("向当前运行的输出链路立即发送一帧 512 通道全 0 数据:\n"
+                               "• 本 tab 输出运行中 → 由该协议接口发出\n"
+                               "• 录制转发运行中 → 发到全部转发目标"));
+    auto *blackRow = new QHBoxLayout();
+    blackRow->addWidget(btnBlackout); blackRow->addStretch();
+    form->addRow(tr("黑场:"), [&]{ auto *w=new QWidget(); w->setLayout(blackRow); return w; }());
+    connect(btnBlackout, &QPushButton::clicked, this, [this, data]{ outputBlackout(data); });
+}
+
+// 黑场 (blank): 经当前运行的输出协议接口发送 512 通道全 0
+void ArtNetRecorderMainWindow::outputBlackout(ProtocolOutputTab *data) {
+    if (!data) return;
+    if (data->sink) {
+        LightFrame f;
+        f.universe = quint16(data->spinUniverse ? data->spinUniverse->value() : 0);
+        f.sourceProtocol = data->type;
+        f.dmxData = QByteArray(512, 0x00);
+        f.timestampUs = QDateTime::currentMSecsSinceEpoch() * 1000;
+        // 协议 Sink 自己决定数据格式、目标、Universe 与串口黑场范围
+        data->sink->blackout();
+        noteOutputSentFrame(data, f.universe, f.dmxData);
+        if (data->bars) data->bars->setData(f.dmxData);
+        updateChannelPanel(data->lblChanInfo, f.universe, 0.0, data->sentCount, 0);
+        feedLiveUniverse(false, f.universe, f.dmxData, f.timestampUs);
+        logSuccess(tr("黑场: 已通过 %1 输出 (%2) 发送 512 通道全 0")
+                       .arg(protocolTypeToString(data->type), data->lblTarget->text()));
+    } else if (m_engine) {
+        m_engine->blackoutOutputs();
+        logSuccess(tr("黑场: 已向录制转发目标发送 512 通道全 0"));
+    } else {
+        logWarn(tr("黑场: 输出未运行 (本 tab 输出与录制转发均未启动), 已忽略"));
+    }
 }
 
 QWidget *ArtNetRecorderMainWindow::buildOutputTabDmx512(ProtocolOutputTab *data) {
@@ -7481,8 +9076,20 @@ QWidget *ArtNetRecorderMainWindow::buildOutputTabDmx512(ProtocolOutputTab *data)
         auto *body = new QWidget();
         auto *form = new QFormLayout(body);
         form->setContentsMargins(0,0,0,0); form->setSpacing(6); form->setLabelAlignment(Qt::AlignRight);
-        data->editSerialPort = new QLineEdit("COM3", body);
-        form->addRow(tr("串口:"), data->editSerialPort);
+        // 多串口输出: 数量 1-8, 每行 = 使能 + COM 口 (可编辑+过滤+跨行去重) + 域编号
+        // (本 tab 不再使用 editSerialPort, 置 null; 单串口旧配置键 dmxOutSerialPort 已废弃)
+        data->spinDmxCount = new QSpinBox(body);
+        data->spinDmxCount->setRange(1, 8);
+        data->spinDmxCount->setValue(1);
+        data->spinDmxCount->setToolTip(tr("DMX512 输出数量 (1-8 行), 每行一个 COM 口对应一个 Universe"));
+        form->addRow(tr("输出端口数量:"), data->spinDmxCount);
+        data->dmxRowsHost = new QWidget(body);
+        auto *rowsLay = new QVBoxLayout(data->dmxRowsHost);
+        rowsLay->setContentsMargins(0, 0, 0, 0); rowsLay->setSpacing(4);
+        form->addRow(tr("串口/域段:"), data->dmxRowsHost);
+        connect(data->spinDmxCount, QOverload<int>::of(&QSpinBox::valueChanged), this,
+                [this, data]{ rebuildDmxPortRows(data); saveUiConfig(); });
+        rebuildDmxPortRows(data);
         auto *btnRow = new QHBoxLayout();
         data->btnStart = new QPushButton(tr("▶ 启动输出")); data->btnStart->setProperty("action","start");
         data->btnStop  = new QPushButton(tr("■ 停止"));     data->btnStop->setProperty("action","stop");
@@ -7491,7 +9098,11 @@ QWidget *ArtNetRecorderMainWindow::buildOutputTabDmx512(ProtocolOutputTab *data)
         form->addRow(tr("操作:"), [&]{ auto *w=new QWidget(); w->setLayout(btnRow); return w; }());
         connect(data->btnStart, &QPushButton::clicked, this, [this,data]{ startOutputTab(data); });
         connect(data->btnStop,  &QPushButton::clicked, this, [this,data]{ stopOutputTab(data); });
-        root->addWidget(createCard(tr("DMX512 输出 (COM 口)"), body), 0, 0);
+
+        addOutputBlackoutRow(data, form);  // 参数卡: "黑场"按钮 (全通道置 0)
+
+        addFwdSourceRadio(data, form);   // 参数卡顶部: "转发输出源"单选钮 (选择入口)
+        root->addWidget(createCard(tr("DMX512 输出 (多串口 · 域段分割)"), body), 0, 0);
     }
     {
         auto *body = new QWidget();
@@ -7502,7 +9113,7 @@ QWidget *ArtNetRecorderMainWindow::buildOutputTabDmx512(ProtocolOutputTab *data)
         data->lblTarget=new QLabel(tr("—"));
         form->addRow(createValLabel(tr("状态:")), data->lblStatus);
         form->addRow(createValLabel(tr("已发送帧:")), [&]{ auto *w=new QWidget(); w->setLayout(c1); return w; }());
-        form->addRow(createValLabel(tr("COM 口:")), data->lblTarget);
+        form->addRow(createValLabel(tr("输出路由:")), data->lblTarget);
 
         // (512 通道数据在下方独立卡片中显示)
 
@@ -7515,6 +9126,7 @@ QWidget *ArtNetRecorderMainWindow::buildOutputTabDmx512(ProtocolOutputTab *data)
             LightFrame f; f.universe = 0; f.sourceProtocol = ProtocolType::Dmx512;
             f.dmxData = QByteArray(512, 0x80); f.timestampUs = QDateTime::currentMSecsSinceEpoch()*1000;
             data->sink->sendFrame(f);
+            noteOutputSentFrame(data, f.universe, f.dmxData);
             if (data->bars) data->bars->setData(f.dmxData);
             updateChannelPanel(data->lblChanInfo,
                                quint16(data->spinUniverse ? data->spinUniverse->value() : f.universe),
@@ -7570,6 +9182,8 @@ QWidget *ArtNetRecorderMainWindow::buildOutputTabSacn(ProtocolOutputTab *data) {
         connect(data->btnStart, &QPushButton::clicked, this, [this,data]{ startOutputTab(data); });
         connect(data->btnStop,  &QPushButton::clicked, this, [this,data]{ stopOutputTab(data); });
 
+        addOutputBlackoutRow(data, form);  // 参数卡: "黑场"按钮 (全通道置 0)
+        addFwdSourceRadio(data, form);   // 参数卡顶部: "转发输出源"单选钮 (选择入口)
         root->addWidget(createCard(tr("sACN (E1.31) 输出目标"), body), 0, 0);
     }
 
@@ -7603,6 +9217,7 @@ QWidget *ArtNetRecorderMainWindow::buildOutputTabSacn(ProtocolOutputTab *data) {
             for (int i = 0; i < 512; ++i) f.dmxData[i] = char(i % 256);
             f.timestampUs = QDateTime::currentMSecsSinceEpoch() * 1000;
             data->sink->sendFrame(f);
+            noteOutputSentFrame(data, f.universe, f.dmxData);
             if (data->bars) data->bars->setData(f.dmxData);
             updateChannelPanel(data->lblChanInfo,
                                quint16(data->spinUniverse ? data->spinUniverse->value() : f.universe),
@@ -7618,6 +9233,7 @@ QWidget *ArtNetRecorderMainWindow::buildOutputTabSacn(ProtocolOutputTab *data) {
             f.dmxData = QByteArray(512, char(0xFF));
             f.timestampUs = QDateTime::currentMSecsSinceEpoch() * 1000;
             data->sink->sendFrame(f);
+            noteOutputSentFrame(data, f.universe, f.dmxData);
             if (data->bars) data->bars->setData(f.dmxData);
             updateChannelPanel(data->lblChanInfo,
                                quint16(data->spinUniverse ? data->spinUniverse->value() : f.universe),
@@ -7643,109 +9259,56 @@ QWidget *ArtNetRecorderMainWindow::buildOutputTabSacn(ProtocolOutputTab *data) {
     return page;
 }
 
-QWidget *ArtNetRecorderMainWindow::buildOutputTabRdm(ProtocolOutputTab *data) {
-    auto *page = new QWidget();
-    auto *root = new QGridLayout(page);
-    root->setContentsMargins(14,14,14,14); root->setHorizontalSpacing(12); root->setVerticalSpacing(12);
-
-    // === 配置 ===
-    {
-        auto *body = new QWidget();
-        auto *form = new QFormLayout(body);
-        form->setContentsMargins(0,0,0,0); form->setSpacing(6); form->setLabelAlignment(Qt::AlignRight);
-
-        data->editRemoteAddr = new QLineEdit("127.0.0.1", body);
-        data->spinRemotePort = new QSpinBox(body); data->spinRemotePort->setRange(1024,65535); data->spinRemotePort->setValue(6454);
-
-        form->addRow(tr("网关 IP:"), data->editRemoteAddr);
-        form->addRow(tr("Art-Net 端口:"), data->spinRemotePort);
-
-        auto *note = new QLabel(tr("ArtRDM (OpCode 0x6000) — 发往 RDM 网关 / Art-Net 节点"));
-        note->setStyleSheet("color: #4b6584; font-size: 11px;"); note->setWordWrap(true);
-        form->addRow(tr("说明:"), note);
-
-        auto *btnRow = new QHBoxLayout();
-        data->btnStart = new QPushButton(tr("▶ 启动输出")); data->btnStart->setProperty("action","start");
-        data->btnStop  = new QPushButton(tr("■ 停止"));     data->btnStop->setProperty("action","stop");
-        data->btnStop->setEnabled(false);
-        btnRow->addWidget(data->btnStart); btnRow->addWidget(data->btnStop); btnRow->addStretch();
-        form->addRow(tr("操作:"), [&]{ auto *w=new QWidget(); w->setLayout(btnRow); return w; }());
-
-        connect(data->btnStart, &QPushButton::clicked, this, [this,data]{ startOutputTab(data); });
-        connect(data->btnStop,  &QPushButton::clicked, this, [this,data]{ stopOutputTab(data); });
-
-        root->addWidget(createCard(tr("RDM 输出目标"), body), 0, 0);
-    }
-
-    // === 实时面板 ===
-    {
-        auto *body = new QWidget();
-        auto *form = new QFormLayout(body);
-        form->setContentsMargins(0,0,0,0); form->setSpacing(6); form->setLabelAlignment(Qt::AlignRight);
-
-        data->lblStatus = new QLabel(tr("未启动")); data->lblStatus->setProperty("role","badge"); data->lblStatus->setProperty("badge","warn");
-        auto *c1 = new QHBoxLayout(); data->lblSentCount = createValNumber(tr("0"),18);
-        c1->addWidget(data->lblSentCount); c1->addStretch();
-        data->lblTarget = new QLabel(tr("—"));
-
-        form->addRow(createValLabel(tr("状态:")), data->lblStatus);
-        form->addRow(createValLabel(tr("已发送 RDM:")), [&]{ auto *w=new QWidget(); w->setLayout(c1); return w; }());
-        form->addRow(createValLabel(tr("目标:")), data->lblTarget);
-
-        auto *testRow = new QHBoxLayout();
-        auto *btnDisc = new QPushButton(tr("🔨 发送 DISC_UNIQUE_BRANCH")); btnDisc->setProperty("action","icon");
-        auto *btnGet = new QPushButton(tr("🔨 发送 GET DEVICE_INFO"));     btnGet->setProperty("action","icon");
-        testRow->addWidget(btnDisc); testRow->addWidget(btnGet); testRow->addStretch();
-        form->addRow(tr("测试发送:"), [&]{ auto *w=new QWidget(); w->setLayout(testRow); return w; }());
-
-        connect(btnDisc, &QPushButton::clicked, this, [this, data]{
-            if (!data->sink) return;
-            LightFrame f; f.hasRdm = true;
-            f.timestampUs = QDateTime::currentMSecsSinceEpoch() * 1000;
-            data->sink->sendFrame(f);   // 空 payload → Sink 内建发现包
-        });
-        connect(btnGet, &QPushButton::clicked, this, [this, data]{
-            if (!data->sink) return;
-            LightFrame f; f.hasRdm = true;
-            // 构造 GET DEVICE_INFO (PID 0x0060) 请求
-            QByteArray rdm(26, 0);
-            rdm[0] = char(0xCC); rdm[1] = char(0x01);
-            rdm[2] = char(0x11); rdm[3] = char(0x00);
-            for (int i = 4; i < 18; ++i) rdm[i] = char(0x00);  // Dest/Src UID 广播
-            rdm[22] = char(0x20);   // GET_COMMAND
-            rdm[23] = char(0x60);   // PID DEVICE_INFO
-            f.rdmPayload = rdm;
-            f.timestampUs = QDateTime::currentMSecsSinceEpoch() * 1000;
-            data->sink->sendFrame(f);
-        });
-
-        root->addWidget(createCard(tr("发送状态"), body), 0, 1);
-
-        // === 数据监视卡片 (512 通道, 跨整行) ===
-        auto *dataCard = createCard(tr("输出数据监视 (512 CH)"),
-                                    createChannelPanel(&data->lblChanInfo, &data->bars, page));
-        dataCard->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-        root->addWidget(dataCard, 2, 0, 1, 2);
-        root->setRowStretch(2, 1);
-
-    }
-
-    root->setColumnStretch(0,1); root->setColumnStretch(1,1);
-    return page;
-}
 
 // --- 输出 tab 启动/停止 ---
 void ArtNetRecorderMainWindow::startOutputTab(ProtocolOutputTab *tab) {
     if (tab->sink) { stopOutputTab(tab); }
 
-    // sACN / RDM 使用 UI 内嵌 Sink (生产层暂未提供)
-    if (tab->key == "sacn") {
+    DmxMultiSink *dmxMulti = nullptr;   // dmx512 tab: 多串口复合 Sink (lblTarget 摘要用)
+
+    // DMX512 使用 UI 本地复合 Sink: 多串口域段分割 (每 COM 口 1 个 Universe)
+    if (tab->key == "dmx512") {
+        QList<DmxPortEntry> entries;
+        QStringList usedPorts;   // 兜底校验: 一个串口只能被一行独占 (同桥接页 usedPorts 逻辑)
+        for (int i = 0; i < tab->dmxPortCombos.size(); ++i) {
+            DmxPortEntry e;
+            e.enabled = tab->dmxEnables.value(i) ? tab->dmxEnables.value(i)->isChecked() : false;
+            QComboBox *cmb = tab->dmxPortCombos.value(i);
+            const int ci = cmb ? cmb->currentIndex() : -1;
+            if (ci >= 0)      e.port = cmb->itemData(ci).toString().trimmed();
+            else if (cmb)     e.port = cmb->currentText().trimmed();   // 手输非列表文本
+            e.universe = tab->dmxUniverseSpins.value(i)
+                             ? quint16(tab->dmxUniverseSpins.value(i)->value()) : quint16(i);
+            if (e.enabled && !e.port.isEmpty()) {
+                bool dup = false;
+                for (const QString &p : usedPorts)
+                    if (p.compare(e.port, Qt::CaseInsensitive) == 0) { dup = true; break; }
+                if (dup) {
+                    logWarn(tr("DMX512 输出 %1 与其他行重复使用串口 %2, 已跳过该行 "
+                               "(一个串口只能接一路 DMX 线, 请为多行选择不同串口)")
+                               .arg(i + 1).arg(e.port));
+                    e.enabled = false;
+                } else {
+                    usedPorts << e.port;
+                }
+            }
+            entries.append(e);
+        }
+        if (usedPorts.isEmpty()) {
+            tab->lblStatus->setText(tr("无有效串口")); tab->lblStatus->setProperty("badge","error");
+            tab->lblStatus->style()->unpolish(tab->lblStatus); tab->lblStatus->style()->polish(tab->lblStatus);
+            logError(tr("DMX512 输出: 无有效串口行 (未启用或未选择 COM 口), 启动取消"));
+            return;
+        }
+        dmxMulti = new DmxMultiSink();
+        dmxMulti->setEntries(entries);
+        tab->sink = dmxMulti;
+    } else if (tab->key == "sacn") {
+        // sACN 使用 UI 内嵌 Sink (生产层暂未提供)
         auto *impl = new SacnSinkImpl();
         if (tab->spinUniverse) impl->universe = quint16(tab->spinUniverse->value());
         if (tab->spinPriority) impl->priority = quint8(tab->spinPriority->value());
         tab->sink = impl;
-    } else if (tab->key == "rdm") {
-        tab->sink = new ArtRdmSinkImpl();
     } else {
         tab->sink = ProtocolFactory::createSink(tab->type);
     }
@@ -7787,11 +9350,17 @@ void ArtNetRecorderMainWindow::startOutputTab(ProtocolOutputTab *tab) {
     tab->btnStart->setEnabled(false); tab->btnStop->setEnabled(true);
     tab->lblStatus->setText(tr("运行中")); tab->lblStatus->setProperty("badge","ok");
     tab->lblStatus->style()->unpolish(tab->lblStatus); tab->lblStatus->style()->polish(tab->lblStatus);
-    tab->lblTarget->setText(params.serialPortName.isEmpty()
-                            ? QString("%1:%2").arg(params.remoteAddress.isEmpty() ? tr("组播") : params.remoteAddress)
-                                  .arg(params.remotePort ? params.remotePort : 5568)
-                            : params.serialPortName);
+    if (dmxMulti) {
+        tab->lblTarget->setText(dmxMulti->routingSummary());   // "COM3→u0 COM4→u1"
+    } else {
+        tab->lblTarget->setText(params.serialPortName.isEmpty()
+                                ? QString("%1:%2").arg(params.remoteAddress.isEmpty() ? tr("组播") : params.remoteAddress)
+                                      .arg(params.remotePort ? params.remotePort : 5568)
+                                : params.serialPortName);
+    }
     logSuccess(tr("%1 Sink 已启动 — 目标 %2").arg(protocolTypeToString(tab->type), tab->lblTarget->text()));
+    applyOutputSourceSelection();   // 运行态变化 → 按选择规则重算各 tab 启动按钮可用性
+    refreshOutputSourceStatus();
 }
 
 void ArtNetRecorderMainWindow::stopOutputTab(ProtocolOutputTab *tab) {
@@ -7803,6 +9372,8 @@ void ArtNetRecorderMainWindow::stopOutputTab(ProtocolOutputTab *tab) {
     tab->lblStatus->setText(tr("已停止")); tab->lblStatus->setProperty("badge","idle");
     tab->lblStatus->style()->unpolish(tab->lblStatus); tab->lblStatus->style()->polish(tab->lblStatus);
     logInfo(tr("%1 Sink 已停止 — 共发送 %2 帧").arg(protocolTypeToString(tab->type)).arg(tab->sentCount));
+    applyOutputSourceSelection();   // 本源 btnStart 恢复受选择规则约束 (非选定源保持禁用)
+    refreshOutputSourceStatus();
 }
 
 // --- 输出 tab 槽 ---
@@ -7828,6 +9399,7 @@ void ArtNetRecorderMainWindow::onOutputTabError(ProtocolOutputTab *tab, const QS
 // ============================================================
 void ArtNetRecorderMainWindow::tickUpdate() {
     m_lblTopClock->setText(QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss"));
+    refreshReplayUi();   // 重演卡状态兜底刷新 (含内建模式播完/输入页手动停止复位)
 
     if (m_startWallUs > 0) {
         qint64 elapsedMs = (QDateTime::currentMSecsSinceEpoch() * 1000 - m_startWallUs) / 1000;
@@ -7871,21 +9443,42 @@ void ArtNetRecorderMainWindow::updateNavIndicators() {
     const bool brRun     = (m_brSocket != nullptr);
     const bool d2aRun    = (m_d2aSocket != nullptr);
     const bool np2dRun   = (m_np2dSource != nullptr);
+    const bool sbrRun    = (m_sbrSocket != nullptr);
     const bool rdmRun    = m_rdmListening;
 
+    // 按标签文本定位导航行 (原硬编码行号在删除"时间码源"页后整体错位 1 行)
+    auto rowOf = [this](const QString &key) {
+        for (int i = 0; i < m_navBaseTexts.size(); ++i)
+            if (m_navBaseTexts.at(i).contains(key, Qt::CaseInsensitive)) return i;
+        return -1;
+    };
+
     const QColor runColor("#00e676");
-    setMark(6,  artnetRun ? QStringLiteral("● 测试中") : QString(), runColor);
-    setMark(7,  npuRun    ? QStringLiteral("● 测试中") : QString(), runColor);
-    setMark(8,  sacnRun   ? QStringLiteral("● 测试中") : QString(), runColor);
-    setMark(9,  rdmRun    ? QStringLiteral("● 测试中") : QString(), runColor);
-    setMark(10, dmxRun    ? QStringLiteral("● 测试中") : QString(), runColor);
-    setMark(11, brRun     ? QStringLiteral("● 转换中") : QString(), QColor("#ffb300"));
-    setMark(12, d2aRun    ? QStringLiteral("● 转换中") : QString(), QColor("#ffb300"));
-    setMark(13, np2dRun   ? QStringLiteral("● 转换中") : QString(), QColor("#ffb300"));
+    setMark(rowOf(QStringLiteral("Art-Net 测试")), artnetRun ? QStringLiteral("● 测试中") : QString(), runColor);
+    setMark(rowOf(QStringLiteral("NPU 测试")),     npuRun    ? QStringLiteral("● 测试中") : QString(), runColor);
+    setMark(rowOf(QStringLiteral("sACN 测试")),    sacnRun   ? QStringLiteral("● 测试中") : QString(), runColor);
+    setMark(rowOf(QStringLiteral("RDM 测试")),     rdmRun    ? QStringLiteral("● 测试中") : QString(), runColor);
+    setMark(rowOf(QStringLiteral("DMX512 测试")),  dmxRun    ? QStringLiteral("● 测试中") : QString(), runColor);
+    setMark(rowOf(QStringLiteral("Art-Net 转 DMX")), brRun   ? QStringLiteral("● 转换中") : QString(), QColor("#ffb300"));
+    setMark(rowOf(QStringLiteral("DMX 转 Art-Net")), d2aRun  ? QStringLiteral("● 转换中") : QString(), QColor("#ffb300"));
+    setMark(rowOf(QStringLiteral("NPU 转 DMX")),   np2dRun   ? QStringLiteral("● 转换中") : QString(), QColor("#ffb300"));
+    setMark(rowOf(QStringLiteral("sACN 转 DMX")),  sbrRun    ? QStringLiteral("● 转换中") : QString(), QColor("#ffb300"));
 
     const bool inActive  = m_liveInActiveUs  > 0 && (nowUs - m_liveInActiveUs)  < 2000000;
     const bool outActive = m_liveOutActiveUs > 0 && (nowUs - m_liveOutActiveUs) < 2000000;
     const QColor dataColor("#00d4ff");
-    setMark(4, inActive  ? QStringLiteral("● 有数据") : QString(), dataColor);
-    setMark(5, outActive ? QStringLiteral("● 有数据") : QString(), dataColor);
+    setMark(rowOf(QStringLiteral("实时输入")), inActive  ? QStringLiteral("● 有数据") : QString(), dataColor);
+    setMark(rowOf(QStringLiteral("实时输出")), outActive ? QStringLiteral("● 有数据") : QString(), dataColor);
+
+    // 录制仪表盘: 有任务在执行时追加「录制中/重演中」字样 (tickUpdate 周期刷新)
+    {
+        const bool recRun  = (m_engine != nullptr);
+        const bool repRun  = m_replayExtActive || m_replayBuiltinActive;
+        QString dashMark;
+        QColor  dashColor = runColor;
+        if (recRun && repRun) { dashMark = QStringLiteral("● 录制中·重演中"); dashColor = QColor("#ff9100"); }
+        else if (recRun)      { dashMark = QStringLiteral("● 录制中"); }
+        else if (repRun)      { dashMark = QStringLiteral("● 重演中"); dashColor = QColor("#ffb300"); }
+        setMark(rowOf(QStringLiteral("录制仪表盘")), dashMark, dashColor);
+    }
 }

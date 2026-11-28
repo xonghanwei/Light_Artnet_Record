@@ -27,6 +27,7 @@ public:
     bool isRunning() const override;
     
     bool sendFrame(const LightFrame &frame) override;
+    void blackout() override;
     quint64 framesSent() const override { return m_sentFrames; }
     
     // 多目标管理 (ArtNet 特有, 在 start 之后调用)

@@ -22,7 +22,9 @@ ArtRecStorage::~ArtRecStorage() {
 
 struct ArtRecHeader ArtRecStorage::toArtRecHeader(const StorageMeta &m) const {
     struct ArtRecHeader h;
-    h.version = m.formatVersion;
+    // 本实现按 v1 帧体布局写入, 版本号必须用 v1 常量;
+    // 不能透传源文件版本 (v2 容器版本会被读取端误判为 v2 而解析失败)
+    h.version = ARTREC_VERSION;
     h.frameRate = m.frameRate;
     h.universeCount = quint16(m.universeCount);
     h.totalFrames = m.totalFrames;
@@ -141,11 +143,6 @@ bool ArtRecStorage::readNextFrame(StorageFrame &frame) {
     frame.universeData = ud;  // key 已就是 universe index
     frame.dataChanged = true; // ArtRecReader 没暴露, 默认 true
     return true;
-}
-
-bool ArtRecStorage::seekToFrame(qint64 frameIndex) {
-    if(!m_openedForRead) return false;
-    return m_reader->seekToFrame(frameIndex);
 }
 
 bool ArtRecStorage::isValid() const {

@@ -2,6 +2,7 @@
 #include "ProtocolFactory.h"
 #include "sources/ArtNetSource.h"
 #include "sources/NpuSource.h"
+#include "sources/MaNet2Source.h"
 #include "sources/Dmx512Source.h"
 #include "sources/ArtRecFileSource.h"
 #include "sinks/ArtNetSink.h"
@@ -11,7 +12,7 @@
 IProtocolSource *ProtocolFactory::createSource(ProtocolType type, QObject *parent) {
     switch (type) {
         case ProtocolType::ArtNet:     return new ArtNetSource(parent);
-        case ProtocolType::Npu:        return new NpuSource(parent);
+        case ProtocolType::Npu:        return new MaNet2Source(parent);   // 真实 MA-Net2 组播协议
         case ProtocolType::Dmx512:     return new Dmx512Source(parent);
         case ProtocolType::ArtRecFile: return new ArtRecFileSource(parent);
         default: return nullptr;
@@ -56,7 +57,7 @@ ProtocolType ProtocolFactory::nameToType(const QString &name) {
 QStringList ProtocolFactory::supportedProtocols() {
     return {
         "artnet",      "Art-Net (UDP 6454)",
-        "npu",         "MA NPU / Ma-Net2 (UDP 9999)",
+        "npu",         "MA MA-Net2 (组播 236.4.0.x:29998/29999)",
         "dmx512",      "DMX512 (串口 RS-485 / USB-DMX)",
         "artrecfile",  "ArtRec 录制文件 (离线重演)"
     };

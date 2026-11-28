@@ -24,6 +24,7 @@ public:
     bool isRunning() const override;
     
     bool sendFrame(const LightFrame &frame) override;
+    void blackout() override;
     quint64 framesSent() const override { return m_sender.totalSentFrames(); }
     
     QString portName() const { return m_sender.portName(); }

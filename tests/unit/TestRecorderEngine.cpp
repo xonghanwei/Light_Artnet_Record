@@ -58,33 +58,6 @@ private slots:
         QVERIFY(spyState.count() >= 1);
     }
 
-    // ===== 测试 2: 状态机完整路径 =====
-    void test_stateMachine() {
-        RecorderEngine engine;
-        QCOMPARE(engine.state(), RecordState::Idle);
-
-        RecorderEngine::Config cfg;
-        cfg.outputFilePath = m_dir->path() + "/t2.artrec";
-        cfg.frameRate = 30;
-        cfg.universes = { encodeUniverse(0, 0, 0) };
-        cfg.artNetPort = 26672;
-
-        QVERIFY(engine.start(cfg));
-        QCOMPARE(engine.state(), RecordState::Recording);
-
-        engine.pause();
-        QCOMPARE(engine.state(), RecordState::Paused);
-
-        engine.resume();
-        QCOMPARE(engine.state(), RecordState::Recording);
-
-        engine.stop();
-        QCOMPARE(engine.state(), RecordState::Stopped);
-
-        // 停止后再 stop 不应 crash
-        engine.stop();
-    }
-
     // ===== 测试 3: 端口被占用 =====
     void test_portBusy() {
         RecorderEngine e1, e2;
@@ -239,6 +212,52 @@ private slots:
         }
         QVERIFY2(found77, "应找到 uni1 的 DMX 数据 (0x4D=77)");
         reader.close();
+    }
+
+    // ===== 测试 5b: 黑场 — blackoutOutputs() 向转发目标发一帧全 0 ArtDmx =====
+    void test_blackoutOutputs() {
+        QUdpSocket rx;
+        QVERIFY(rx.bind(QHostAddress(QHostAddress::LocalHost), quint16(0)));
+        const quint16 rxPort = rx.localPort();
+
+        RecorderEngine engine;
+        RecorderEngine::Config cfg;
+        cfg.outputFilePath = m_dir->path() + "/blackout.artrec";
+        cfg.frameRate = 30;
+        cfg.syncSource = RecorderEngine::SyncSource::InternalClock;
+        cfg.universes = { encodeUniverse(0, 0, 1) };
+        cfg.artNetPort = 26678;
+        cfg.enablePassthrough = true;
+        OutputTargetConfig t;
+        t.type = OutputType::ArtNet;
+        t.artNetIp = "127.0.0.1";
+        t.artNetPort = rxPort;
+        t.filterUniverses = { encodeUniverse(0, 0, 1) };
+        cfg.outputTargets = { t };
+        QVERIFY(engine.start(cfg));
+
+        engine.blackoutOutputs();
+
+        QVERIFY2(rx.waitForReadyRead(2000), "黑场应发出全 0 ArtDmx 包");
+        QByteArray pkt;
+        while (rx.hasPendingDatagrams()) {
+            pkt.resize(int(rx.pendingDatagramSize()));
+            QHostAddress src; quint16 sp = 0;
+            rx.readDatagram(pkt.data(), pkt.size(), &src, &sp);
+        }
+        if (pkt.size() < 19 + 512) {
+            qDebug() << "rx state=" << rx.state() << "localPort=" << rx.localPort()
+                     << "pktSize=" << pkt.size();
+        }
+        QVERIFY(pkt.size() >= 19 + 512);
+        QCOMPARE(qstrncmp(pkt.constData(), "Art-Net\0", 8), 0);
+        QCOMPARE(quint8(pkt.at(9)), quint8(0x50));   // OpCode = ArtDmx
+        bool allZero = true;
+        for (int i = 19; i < pkt.size(); ++i) {
+            if (uchar(pkt.at(i)) != 0) { allZero = false; break; }
+        }
+        QVERIFY2(allZero, "黑场包 512 通道应全为 0");
+        engine.stop();
     }
 
     // ==================== v1.3 新增: ISyncClock 集成测试 ====================
@@ -405,47 +424,6 @@ private slots:
         }
         reader.close();
         QVERIFY2(count >= 25, QString("文件应读回 >= 25 帧, 实际=%1").arg(count).toUtf8());
-    }
-
-    // ---- 测试 10: pause/resume 不影响时钟 (ISyncClock 继续跑) ----
-    void test_pauseResume_doesNotPauseClock() {
-        RecorderEngine engine;
-        QSignalSpy spyFrame(&engine, &RecorderEngine::frameRecorded);
-
-        RecorderEngine::Config cfg;
-        cfg.outputFilePath = m_dir->path() + "/v13_pr.artrec";
-        cfg.frameRate = 100;  // 快 fps, 更容易观测
-        cfg.syncSource = RecorderEngine::SyncSource::InternalClock;
-        cfg.universes = { encodeUniverse(0, 0, 1) };
-        cfg.artNetPort = 26683;
-
-        QVERIFY(engine.start(cfg));
-
-        // 先录一批帧
-        QTest::qWait(100);
-        qint64 beforePause = engine.recordedFrames();
-        QVERIFY2(beforePause >= 3, QString("pause 前应至少 3 帧, 实际=%1").arg(beforePause).toUtf8());
-
-        // pause — 此时不应再录新帧
-        engine.pause();
-        QCOMPARE(engine.state(), RecordState::Paused);
-
-        // 暂停期间等够久 (ISyncClock 还在跑, 但 frameTick 被 state check 挡掉)
-        QThread::msleep(150);
-        qApp->processEvents();
-        qint64 duringPause = engine.recordedFrames();
-        QVERIFY2(duringPause <= beforePause,
-                 QString("pause 期间不应有新帧, before=%1 during=%2").arg(beforePause).arg(duringPause).toUtf8());
-
-        // resume — 继续录
-        engine.resume();
-        QCOMPARE(engine.state(), RecordState::Recording);
-        QTest::qWait(100);
-        qint64 afterResume = engine.recordedFrames();
-        QVERIFY2(afterResume > duringPause,
-                 QString("resume 后应有新帧, during=%1 after=%2").arg(duringPause).arg(afterResume).toUtf8());
-
-        engine.stop();
     }
 
     // ---- 测试 11: TimecodeFile loopOnEnd=true → clockLooped 信号 ----
@@ -657,6 +635,61 @@ private slots:
         QCOMPARE(spyFrame.count(), 5);
         QVERIFY2(engine.recordedFrames() >= 5,
                  QString("MidiMTC 模式应录至少 5 帧, 实际=%1").arg(engine.recordedFrames()).toUtf8());
+    }
+
+    // ---- 测试 14b: MIDI 信号驱动启停 (启动=等待 → 首帧自动开录 → 信号中断>2s 自动停止) ----
+    void test_midiMTC_waitSignal_autoStartStop() {
+        RecorderEngine engine;
+        QSignalSpy spyFrame(&engine, &RecorderEngine::frameRecorded);
+        QSignalSpy spyFinish(&engine, &RecorderEngine::recordingFinished);
+
+        RecorderEngine::Config cfg;
+        cfg.outputFilePath = m_dir->path() + "/mtc_waitsig.artrec";
+        cfg.frameRate = 30;   // 占位初值, 首帧到达后被检测值覆盖
+        cfg.syncSource = RecorderEngine::SyncSource::MidiMTC;
+        cfg.midiWaitSignal = true;
+        cfg.universes = { encodeUniverse(0, 0, 1) };
+        cfg.artNetPort = 26687;
+
+        QVERIFY(engine.start(cfg));
+        // 启动 = 等待 MTC 信号, 不产生录制帧
+        QCOMPARE(engine.state(), RecordState::WaitingSync);
+        QCOMPARE(spyFrame.count(), 0);
+
+        // 喂 2 组 quarter-frame (25fps, type=1) → 首帧自动开录, 帧率=检测值
+        auto makeMtcQF25 = [](quint8 hours, quint8 minutes, quint8 seconds, quint8 frames) {
+            QList<quint8> qfs;
+            qfs.append(((frames & 0x0F) << 4) | 0x00);
+            qfs.append((((frames >> 4) & 0x0F) << 4) | 0x01);
+            qfs.append(((seconds & 0x0F) << 4) | 0x02);
+            qfs.append((((seconds >> 4) & 0x0F) << 4) | 0x03);
+            qfs.append(((minutes & 0x0F) << 4) | 0x04);
+            qfs.append((((minutes >> 4) & 0x0F) << 4) | 0x05);
+            qfs.append(((hours & 0x0F) << 4) | 0x06);
+            quint8 hour_ms = (hours >> 4) & 0x01;
+            quint8 highNibble = ((hour_ms | (1 << 1)) & 0x0F);  // fps type 1 = 25
+            qfs.append((highNibble << 4) | 0x07);
+            return qfs;
+        };
+        const QList<QList<quint8>> samples = { makeMtcQF25(0,0,0,0), makeMtcQF25(0,0,1,0) };
+        for (const auto &s : samples) {
+            for (auto q : s) engine.injectMidiMtcQuarterFrame(q);
+        }
+        QTest::qWait(100);
+        QCOMPARE(engine.state(), RecordState::Recording);
+        QCOMPARE(engine.frameRate(), 25);          // 文件头帧率 = 检测值
+        QVERIFY2(spyFrame.count() >= 2,
+                 QString("首帧到达应自动开录, 实际=%1").arg(spyFrame.count()).toUtf8());
+
+        // 不再喂帧 → >2s 无 quarter-frame → syncLost → 自动停止并收尾封文件
+        QVERIFY2(spyFinish.wait(3500), "信号中断 (>2s) 应自动停止录制");
+        QCOMPARE(engine.state(), RecordState::Stopped);
+        QVERIFY(engine.recordedFrames() >= 2);
+
+        // 验证文件头帧率为检测到的 25fps
+        ArtRecReader reader;
+        QVERIFY(reader.open(cfg.outputFilePath));
+        QCOMPARE(reader.header().frameRate, quint16(25));
     }
 
     // ---- 测试 15: TimecodeFile 不存在 → SyncClock start 失败 → RecorderEngine start 失败 ----

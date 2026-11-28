@@ -55,7 +55,6 @@ private slots:
     void test_artrec_roundTrip_singleUniverse();
     void test_artrec_roundTrip_multiUniverse();
     void test_artrec_metaConsistency();
-    void test_artrec_seekToFrame();                         // ← 新增: ArtRec 自己的 seek
 
     // ============ JsonStorage ============
     void test_json_formatName_ext();
@@ -71,7 +70,6 @@ private slots:
 
     // ============ 跨格式一致性 ============
     void test_crossFormat_identicalData();
-    void test_seekToFrame();                               // 原有的 Json+Xml seek
 
 private:
     // 通用: 创建一份 StorageMeta + universes + frames 供各格式测试复用
@@ -474,52 +472,6 @@ void TestStorageFormats::test_crossFormat_identicalData() {
     verifyIdentical(&js2, jsonPath,   &xs2, xmlPath);   // json vs xml
 }
 
-void TestStorageFormats::test_seekToFrame() {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-
-    StorageMeta meta = makeMeta();
-    auto unis = makeUniverses(2);
-    auto frames = makeFrames(10, 2);
-
-    // 用 JsonStorage 测试 seek (因为它实现了 readCursor)
-    JsonStorage fmt;
-    QVERIFY(fmt.create(dir.path() + "/seek.json", meta, unis));
-    for(const auto &f : frames) QVERIFY(fmt.writeFrame(f));
-    QVERIFY(fmt.finalize(frames.size(), frames.last().timestampUs));
-    fmt.close();
-
-    QVERIFY(fmt.open(dir.path() + "/seek.json"));
-
-    // seek 到 frame 5, 读出来应该是第 5 帧
-    QVERIFY(fmt.seekToFrame(5));
-    StorageFrame f5;
-    QVERIFY(fmt.readNextFrame(f5));
-    QCOMPARE(f5.frameIndex, qint64(5));
-
-    // 再 seek 到 frame 0
-    QVERIFY(fmt.seekToFrame(0));
-    StorageFrame f0;
-    QVERIFY(fmt.readNextFrame(f0));
-    QCOMPARE(f0.frameIndex, qint64(0));
-
-    fmt.close();
-
-    // XmlStorage 同样测试
-    XmlStorage xfmt;
-    QVERIFY(xfmt.create(dir.path() + "/seek.xml", meta, unis));
-    for(const auto &f : frames) QVERIFY(xfmt.writeFrame(f));
-    QVERIFY(xfmt.finalize(frames.size(), frames.last().timestampUs));
-    xfmt.close();
-
-    QVERIFY(xfmt.open(dir.path() + "/seek.xml"));
-    QVERIFY(xfmt.seekToFrame(7));
-    StorageFrame fx;
-    QVERIFY(xfmt.readNextFrame(fx));
-    QCOMPARE(fx.frameIndex, qint64(7));
-    xfmt.close();
-}
-
 // ============================================================
 // 通用模板: 对 ArtRecStorage / JsonStorage / XmlStorage 各执行同一个 fn
 // ============================================================
@@ -809,65 +761,6 @@ void TestStorageFormats::test_error_openBeforeCreateOrFinalize() {
     // open 这种不完整文件 → 应该失败 (ArtRec 文件头里 totalFrames 可能不对)
     // 注: ArtRecStorage 底层用 ArtRecReader, 它只校验魔数, 不校验 finalize 字段
     // 所以这里只记录现象, 不强求所有格式都 fail
-}
-
-// ============================================================
-// ArtRecStorage seek (之前只测了 Json + Xml)
-// ============================================================
-
-void TestStorageFormats::test_artrec_seekToFrame() {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-
-    StorageMeta meta = makeMeta();
-    auto unis = makeUniverses(2);
-    auto frames = makeFrames(20, 2);
-
-    ArtRecStorage fmt;
-    QVERIFY(fmt.create(dir.path() + "/seek.artrec", meta, unis));
-    for(const auto &fr : frames) QVERIFY(fmt.writeFrame(fr));
-    QVERIFY(fmt.finalize(frames.size(), frames.last().timestampUs));
-    fmt.close();
-
-    QVERIFY(fmt.open(dir.path() + "/seek.artrec"));
-
-    // 1) seekToFrame(0) 读第 0 帧
-    QVERIFY(fmt.seekToFrame(0));
-    StorageFrame f0;
-    QVERIFY(fmt.readNextFrame(f0));
-    QCOMPARE(f0.frameIndex, qint64(0));
-
-    // 2) seekToFrame(10) 读第 10 帧
-    QVERIFY(fmt.seekToFrame(10));
-    StorageFrame f10;
-    QVERIFY(fmt.readNextFrame(f10));
-    QCOMPARE(f10.frameIndex, qint64(10));
-    QCOMPARE(f10.timestampUs, frames[10].timestampUs);
-
-    // 3) seekToFrame(19) 读最后一帧
-    QVERIFY(fmt.seekToFrame(19));
-    StorageFrame f19;
-    QVERIFY(fmt.readNextFrame(f19));
-    QCOMPARE(f19.frameIndex, qint64(19));
-    QCOMPARE(f19.universeData.size(), 2);
-
-    // 4) seekToFrame(20) (越界 == totalFrames) → 应该返回 false
-    QVERIFY(!fmt.seekToFrame(20));
-
-    // 5) seekToFrame(-1) → 应该返回 false
-    QVERIFY(!fmt.seekToFrame(-1));
-
-    // 6) seek 完之后再从头顺序读 → 验证文件没被 seek 破坏
-    QVERIFY(fmt.seekToFrame(0));
-    StorageFrame seq;
-    int seqCount = 0;
-    while(fmt.readNextFrame(seq)) {
-        QCOMPARE(seq.frameIndex, qint64(seqCount));
-        ++seqCount;
-    }
-    QCOMPARE(seqCount, 20);
-
-    fmt.close();
 }
 
 QTEST_MAIN(TestStorageFormats)

@@ -59,6 +59,7 @@ bool Dmx512Source::start(const ConnectionParams &params) {
     m_framesReceived = 0;
     m_readBuffer.clear();
     m_rxLocked = false;
+    m_usbPro = false;
     m_rxLastChunkUs = -1;
     m_rxClock.restart();
     m_filterUniverses = params.filterUniverses;
@@ -114,6 +115,20 @@ void Dmx512Source::processSerialData() {
     constexpr qint64 kBreakGapUs = 5000;
     const bool headEvent = gapUs > kBreakGapUs && quint8(incoming[0]) == 0x00;
 
+    // ── DMX USB Pro 界面盒自动识别: 块首 0x7E (裸 DMX 帧头恒 0x00, 不混淆) ──
+    if (!m_usbPro && quint8(incoming[0]) == 0x7E) {
+        m_usbPro = true;
+        m_rxLocked = false;
+        m_readBuffer.clear();
+        LOG_INFO("[Dmx512Source] 检测到 DMX USB Pro 界面盒帧 (7E 头), 切换 USB Pro 解析");
+    }
+    if (m_usbPro) {
+        m_readBuffer.append(incoming);
+        drainUsbPro();
+        if (m_readBuffer.size() > 4096) m_readBuffer.clear();
+        return;
+    }
+
     if (!m_rxLocked) {
         // 未锁相: 丢弃一切非帧头字节, 只等"0x00 + 大间隔"事件重新锁定。
         // 不再"找 0x00 即对齐" —— 数据含 0x00 时会永久锁死在数据内
@@ -155,5 +170,36 @@ void Dmx512Source::processSerialData() {
     if (m_readBuffer.size() > 4096) {
         m_readBuffer.clear();
         m_rxLocked = false;
+    }
+}
+
+void Dmx512Source::drainUsbPro() {
+    // DMX USB Pro: 7E <lenL> <lenH> <payload(lenB)>; payload[0]=0x08 DMX接收,
+    // payload[1]=起始码(0x00), payload[2..]=通道数据。
+    // 通道数据可能含 0x7E → 只信帧首 + len + payload[0]==0x08 三重校验, 失败移 1 字节重找。
+    while (!m_readBuffer.isEmpty()) {
+        const int i = m_readBuffer.indexOf('\x7E');
+        if (i < 0) { m_readBuffer.clear(); return; }
+        if (i > 0) m_readBuffer.remove(0, i);
+        if (m_readBuffer.size() < 3) return;
+        const int len = quint8(m_readBuffer[1]) | (quint8(m_readBuffer[2]) << 8);
+        if (len < 2 || len > 515) { m_readBuffer.remove(0, 1); continue; }
+        if (m_readBuffer.size() < 3 + len) return;  // 半帧, 等下一块
+        const QByteArray payload = m_readBuffer.mid(3, len);
+        if (quint8(payload[0]) != 0x08) { m_readBuffer.remove(0, 1); continue; }
+        m_readBuffer.remove(0, 3 + len);
+        if (payload.size() < 2 || quint8(payload[1]) != 0x00) continue;  // 非零起始码 (RDM 等) 跳过
+        QByteArray chans = payload.mid(2);
+        if (chans.isEmpty()) continue;
+        if (chans.size() < 512) chans.append(QByteArray(512 - chans.size(), '\0'));
+        LightFrame lf;
+        lf.sourceProtocol = ProtocolType::Dmx512;
+        lf.universe = 0;
+        lf.universeRaw = 0;
+        lf.dmxData = chans;
+        lf.timestampUs = QDateTime::currentMSecsSinceEpoch() * 1000;
+        lf.sequence = quint32(m_framesReceived);
+        m_framesReceived++;
+        emit frameReceived(lf);
     }
 }

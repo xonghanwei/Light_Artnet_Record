@@ -48,6 +48,9 @@ public:
      * @return 成功返回true
      */
     bool sendFrame(const QByteArray &channels);
+
+    /** @brief 向当前串口发送一帧 512 通道全 0 */
+    void blackout();
     
     /**
      * @brief 发送 DMX512 帧 (原始字节数组, 必须恰好 513 字节含 start code)
@@ -99,6 +102,19 @@ public:
      * @brief 列出系统可用的串口
      */
     static QStringList availablePorts();
+
+    /**
+     * @brief 按 USB VID/PID 识别串口对应的 USB 转串口芯片, 推荐 BREAK 生成方式
+     *
+     * SETBREAK 在线上的实际效果因驱动而异 (PL2303 恒返回成功但线上无 break,
+     * 运行时回退检测不到), 按芯片预判比"先试硬件再降级"可靠:
+     *   FTDI (0403) / CP210x (10C4) → 0 硬件 Break (驱动可靠; USB-DMX 界面盒均为 FTDI)
+     *   CH340/341 (1A86) / PL2303 (067B) / 未知 → 1 波特率模拟
+     * @param portName 串口名 ("COM3")
+     * @param suggestedBreakMode 输出推荐模式 (可为 nullptr)
+     * @return 芯片描述, 如 "FTDI FT232R/FT245R (0403:6001)"
+     */
+    static QString detectUsbChip(const QString &portName, int *suggestedBreakMode = nullptr);
     
     /**
      * @brief 常用波特率
@@ -182,6 +198,9 @@ public:
      *        全部端口在绝对时刻 targetUs (nowUs() 时基) 同时发出 BREAK
      */
     void commit(const QVector<QByteArray> &frames, quint64 targetUs);
+
+    /** @brief 全部已打开串口在同一节拍发送 512 通道全 0 */
+    void blackout();
 
     /// 单调时钟绝对时刻 (μs), 与 commit 的 targetUs 同时基
     static quint64 nowUs();

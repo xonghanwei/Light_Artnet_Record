@@ -11,6 +11,7 @@
 #include <QSignalSpy>
 #include <QThread>
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <cstring>
 
 #include "core/Common.h"
@@ -67,6 +68,19 @@ static QList<QNetworkDatagram> drainAll(QUdpSocket &sock) {
         result.append(sock.receiveDatagram());
     }
     return result;
+}
+
+static bool waitForDatagrams(QUdpSocket &sock, QList<QNetworkDatagram> &out,
+                             int expected, int timeoutMs = 1500) {
+    QElapsedTimer timer;
+    timer.start();
+    while (out.size() < expected && timer.elapsed() < timeoutMs) {
+        out.append(drainAll(sock));
+        if (out.size() >= expected) break;
+        QTest::qWait(5);
+    }
+    out.append(drainAll(sock));
+    return out.size() >= expected;
 }
 
 // ============================================================
@@ -362,6 +376,114 @@ private slots:
         QCOMPARE(spyA.count(), 1);
         QCOMPARE(spyB.count(), 2);
 
+        sink.stop();
+    }
+
+    // ===== 独立黑场接口 =====
+
+    void test_artNet_blackout_allTargetsAndUniverses() {
+        QUdpSocket listenerA, listenerB;
+        QVERIFY(listenerA.bind(QHostAddress::LocalHost, 16580));
+        QVERIFY(listenerB.bind(QHostAddress::LocalHost, 16581));
+
+        ArtNetSink sink;
+        QVERIFY(sink.start(ConnectionParams{}));
+        const quint16 uni1 = 1, uni2 = 2, uni3 = 3;
+        sink.addTarget("127.0.0.1", 16580, {uni1, uni2});
+        sink.addTarget("127.0.0.1", 16581); // 未过滤: 覆盖配置域和已输出域
+
+        // uni3 只进入已输出集合; 黑场还应包含目标配置的 uni1/uni2
+        sink.sendFrame(makeFrame(uni3, QByteArray(512, 0x55)));
+        QList<QNetworkDatagram> initial;
+        QVERIFY(waitForDatagrams(listenerB, initial, 1));
+        drainAll(listenerA);
+
+        IProtocolSink *abstractSink = &sink;
+        abstractSink->blackout();
+
+        QList<QNetworkDatagram> datagramsA, datagramsB;
+        QVERIFY(waitForDatagrams(listenerA, datagramsA, 2));
+        QVERIFY(waitForDatagrams(listenerB, datagramsB, 3));
+        QCOMPARE(datagramsA.size(), 2);
+        QCOMPARE(datagramsB.size(), 3);
+
+        auto inspect = [](const QList<QNetworkDatagram> &datagrams, QSet<int> &seen) {
+            bool allZero = true;
+            const QByteArray zeros(512, '\0');
+            for (const auto &datagram : datagrams) {
+                ArtNetDmxRxPacket pkt;
+                if (!parseArtNetPacket(datagram.data(), pkt)) {
+                    allZero = false;
+                    continue;
+                }
+                const int universe = int((pkt.netSubNet >> 4) << 8)
+                                   | int((pkt.netSubNet & 0x0F) << 4)
+                                   | int(pkt.subUni);
+                seen.insert(universe);
+                if (std::memcmp(pkt.dmxData, zeros.constData(), 512) != 0)
+                    allZero = false;
+            }
+            return allZero;
+        };
+
+        QSet<int> seenA, seenB;
+        QVERIFY(inspect(datagramsA, seenA));
+        QVERIFY(inspect(datagramsB, seenB));
+        const QSet<int> expectedA = QSet<int>() << 1 << 2;
+        const QSet<int> expectedB = QSet<int>() << 1 << 2 << 3;
+        QCOMPARE(seenA, expectedA);
+        QCOMPARE(seenB, expectedB);
+        sink.stop();
+    }
+
+    void test_npu_blackout_allTargetsAndUniverses() {
+        QUdpSocket listenerA, listenerB;
+        QVERIFY(listenerA.bind(QHostAddress::LocalHost, 10080));
+        QVERIFY(listenerB.bind(QHostAddress::LocalHost, 10081));
+
+        NpuSink sink;
+        ConnectionParams params;
+        params.filterUniverses = QList<quint16>{7, 9};
+        QVERIFY(sink.start(params));
+        sink.addTarget("127.0.0.1", 10080);
+        sink.addTarget("127.0.0.1", 10081);
+        sink.sendFrame(makeFrameRaw(8, QByteArray(512, 0x66)));
+
+        QList<QNetworkDatagram> initialA, initialB;
+        QVERIFY(waitForDatagrams(listenerA, initialA, 1));
+        QVERIFY(waitForDatagrams(listenerB, initialB, 1));
+
+        IProtocolSink *abstractSink = &sink;
+        abstractSink->blackout();
+
+        QList<QNetworkDatagram> datagramsA, datagramsB;
+        QVERIFY(waitForDatagrams(listenerA, datagramsA, 3));
+        QVERIFY(waitForDatagrams(listenerB, datagramsB, 3));
+        QCOMPARE(datagramsA.size(), 3);
+        QCOMPARE(datagramsB.size(), 3);
+
+        auto inspect = [](const QList<QNetworkDatagram> &datagrams, QSet<int> &seen) {
+            bool allZero = true;
+            const QByteArray zeros(512, '\0');
+            for (const auto &datagram : datagrams) {
+                NpuDmxRxPacket pkt;
+                if (!parseNpuPacket(datagram.data(), pkt)) {
+                    allZero = false;
+                    continue;
+                }
+                seen.insert(pkt.universe);
+                if (std::memcmp(pkt.dmxData, zeros.constData(), 512) != 0)
+                    allZero = false;
+            }
+            return allZero;
+        };
+
+        QSet<int> seenA, seenB;
+        QVERIFY(inspect(datagramsA, seenA));
+        QVERIFY(inspect(datagramsB, seenB));
+        const QSet<int> expected = QSet<int>() << 7 << 8 << 9;
+        QCOMPARE(seenA, expected);
+        QCOMPARE(seenB, expected);
         sink.stop();
     }
 

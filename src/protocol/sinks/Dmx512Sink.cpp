@@ -47,3 +47,7 @@ bool Dmx512Sink::sendFrame(const LightFrame &frame) {
     }
     return ok;
 }
+
+void Dmx512Sink::blackout() {
+    m_sender.blackout();
+}

@@ -223,7 +223,6 @@ enum class RecordState {
     Idle,           // 空闲
     WaitingSync,    // 等待同步信号
     Recording,      // 录制中
-    Paused,         // 暂停
     Stopped         // 已停止
 };
 
@@ -232,7 +231,6 @@ inline QString recordStateToString(RecordState state) {
         case RecordState::Idle: return "Idle";
         case RecordState::WaitingSync: return "Waiting Sync";
         case RecordState::Recording: return "Recording";
-        case RecordState::Paused: return "Paused";
         case RecordState::Stopped: return "Stopped";
     }
     return "Unknown";

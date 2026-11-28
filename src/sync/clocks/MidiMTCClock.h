@@ -34,6 +34,13 @@ public:
     qint64 currentTimestampUs() const override;
     int frameRate() const override { return m_frameRate; }
 
+    /** WinMM 回调线程调用: 勾选"同步输出"时把收到的 MTC 原始消息转发到输出端口 */
+    void forwardMtcShortMsg(quint32 rawMsg);
+
+signals:
+    /** 信号驱动模式 (config.midiWaitSignal) 下, 已开始收帧后 >2s 无 MTC 消息 */
+    void syncLost();
+
 public slots:
     /** 外部 (MIDI 端口回调) 收到一个 MTC quarter-frame 时调用 */
     void onMtcQuarterFrame(quint8 nibble);
@@ -47,6 +54,8 @@ private slots:
 private:
     bool openMidiInput(const SyncClockConfig &config);
     void closeMidiInput();
+    bool openMidiOutput(const SyncClockConfig &config);
+    void closeMidiOutput();
     // Quarter-frame 累积器
     struct QFAccum {
         quint8 frame_ls = 0, frame_ms = 0;
@@ -76,6 +85,8 @@ private:
 
     QTimer *m_timeoutTimer = nullptr;
     void *m_midiInHandle = nullptr;   // WinMM HMIDIIN (仅 Windows 有效)
+    void *m_midiOutHandle = nullptr;  // WinMM HMIDIOUT 同步输出端口 (仅 Windows 有效)
+    bool   m_hasFrame = false;        // 是否已收到过完整帧 (信号驱动模式的超时依据)
 };
 
 #endif // MIDI_MTC_CLOCK_H

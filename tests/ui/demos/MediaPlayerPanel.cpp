@@ -344,9 +344,11 @@ void MediaPlayerPanel::buildUi() {
         if (!path.isEmpty()) openFile(path);
     });
     connect(m_btnPlay, &QPushButton::clicked, this, [this]{
+        emit playClicked();
         if (isPlaying()) pause(); else play();
     });
     connect(m_btnStop, &QPushButton::clicked, this, [this]{
+        emit stopClicked();
         stop();
         seekTo(0);
     });
@@ -364,6 +366,9 @@ void MediaPlayerPanel::buildUi() {
     });
     connect(m_player, &QMediaPlayer::stateChanged, this, [this](QMediaPlayer::State st){
         m_btnPlay->setText(st == QMediaPlayer::PlayingState ? tr("⏸ 暂停") : tr("▶ 播放"));
+    });
+    connect(m_player, &QMediaPlayer::mediaStatusChanged, this, [this](QMediaPlayer::MediaStatus st){
+        if (st == QMediaPlayer::EndOfMedia) emit mediaEnded();
     });
     connect(m_player, &QMediaPlayer::videoAvailableChanged, this, [this](bool ok){
         m_hasVideo = ok;
@@ -388,9 +393,13 @@ void MediaPlayerPanel::buildUi() {
             });
 
     connect(m_slider, &QSlider::sliderMoved, this, [this](int v){
+        if (!m_seekEnabled) return;
         if (durationMs() > 0) seekTo(qint64(durationMs()) * v / 1000);
     });
-    connect(m_wave, &AudioWaveformView::seekRequested, this, [this](qint64 ms){ seekTo(ms); });
+    connect(m_wave, &AudioWaveformView::seekRequested, this, [this](qint64 ms){
+        if (!m_seekEnabled) return;
+        seekTo(ms);
+    });
 
     // ------------------------------------------------------------
     // QAudioDecoder — 全文件解码, 生成波形峰值
@@ -416,9 +425,8 @@ bool MediaPlayerPanel::openFile(const QString &path) {
     m_filePath = path;
     m_player->setMedia(QUrl::fromLocalFile(path));
 
-    const QFileInfo fi(path);
-    m_lblFile->setText(fi.fileName());
-    m_lblFile->setToolTip(path);
+    m_fpsKnown = false;   // 帧率待探测回填 (fileOpened → probeMediaFile → setTimecodeFrameRate)
+    updateFileLabel();
 
     m_wave->setDurationMs(0);
     m_wave->setPositionMs(0);
@@ -465,10 +473,36 @@ void MediaPlayerPanel::seekTo(qint64 ms) {
     updateTimeLabels();
 }
 
+void MediaPlayerPanel::setSeekEnabled(bool on) {
+    m_seekEnabled = on;
+    m_slider->setEnabled(on);   // 录制中进度条置灰, 波形点击被忽略
+}
+
+void MediaPlayerPanel::setPlayEnabled(bool on) {
+    // 录制中禁用 播放/暂停 键: 录制一录到底, 不存在暂停语义
+    m_btnPlay->setEnabled(on);
+}
+
 void MediaPlayerPanel::setTimecodeFrameRate(int fps) {
     m_fps = qBound(1, fps, 120);
+    m_fpsKnown = true;
+    updateFileLabel();
     updateTimeLabels();
     emit mediaInfoChanged(m_fps, m_hasVideo);
+}
+
+// 文件名回显: "name @ 30 fps"; 帧率未探测出时 "name @ -- fps"
+void MediaPlayerPanel::updateFileLabel() {
+    if (!m_lblFile) return;
+    if (m_filePath.isEmpty()) {
+        m_lblFile->setText(tr("未选择文件"));
+        m_lblFile->setToolTip(QString());
+        return;
+    }
+    m_lblFile->setText(m_fpsKnown ? tr("%1 @ %2 fps").arg(QFileInfo(m_filePath).fileName())
+                                             .arg(m_fps)
+                                  : tr("%1 @ -- fps").arg(QFileInfo(m_filePath).fileName()));
+    m_lblFile->setToolTip(m_filePath);
 }
 
 // ------------------------------------------------------------

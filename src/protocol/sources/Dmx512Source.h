@@ -61,6 +61,13 @@ private:
     qint64        m_rxLastChunkUs  = -1;     // 上一块到达时刻 (µs); -1 = 无
     QElapsedTimer m_rxClock;                 // 块间隔微秒时钟 (start 时重启)
 
+    // —— DMX USB Pro 界面盒模式 (Enttec/MA USB-DMX widget, 自动识别) ——
+    // widget 把 XLR 总线收到的 DMX 重新打包: 7E <lenL> <lenH> <payload>,
+    // payload[0]=0x08 (DMX 接收), payload[1]=起始码 0x00, 其后为通道数据。
+    // 裸 DMX 帧头恒 0x00, 与 7E 不会混淆, 按块首字节自动切换。
+    bool m_usbPro = false;
+    void drainUsbPro();
+
     // DMX512 一帧 = BREAK + MAB + Start Code(0x00) + 512 channel bytes
     // 串口层我们读到的已经是 channel bytes
 };

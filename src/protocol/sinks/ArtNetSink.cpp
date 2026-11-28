@@ -50,6 +50,10 @@ bool ArtNetSink::sendFrame(const LightFrame &frame) {
     return true;
 }
 
+void ArtNetSink::blackout() {
+    m_sender.blackout();
+}
+
 int ArtNetSink::addTarget(const QString &ip, quint16 port,
                           const QList<quint16> &universeFilter) {
     return m_sender.addTarget(ip, port, universeFilter);

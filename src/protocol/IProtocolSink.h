@@ -54,6 +54,15 @@ public:
      * @return 成功返回 true
      */
     virtual bool sendFrame(const LightFrame &frame) = 0;
+
+    /**
+     * @brief 独立黑场接口
+     *
+     * 由具体协议按自己的数据格式发送 512 通道全 0:
+     * 网络输出发到全部目标及已配置/已输出过的 Universe;
+     * 串口输出发到全部已打开端口。只发送一轮, 不锁定后续帧。
+     */
+    virtual void blackout() = 0;
     
     /**
      * @brief 批量发送 (同一帧数据发给多个 Universe 的场景, 由 Sink 自己 fan-out)

@@ -88,6 +88,7 @@ private slots:
     // ===== MidiMTCClock 边界 =====
     void test_midiMTC_waitingRestart_skipsBroken();
     void test_midiMTC_timeoutAfter2s();
+    void test_midiMTC_waitSignal_syncLostAfterGap();
     void test_midiMTC_type0_fps24();
 
     // ===== TimecodeFileClock 边界 =====
@@ -1174,6 +1175,47 @@ void TestSyncClock::test_midiMTC_timeoutAfter2s() {
              QString("错误消息应提到超时, 实际=%1")
                  .arg(spyErr.at(0).at(0).toString()).toUtf8());
     QVERIFY(!clk.isRunning());
+
+    clk.stop();
+}
+
+// 信号驱动模式 (midiWaitSignal=true): 首帧到达前不判超时;
+// 收到帧后 >2s 无 quarter-frame → emit syncLost (不走 errorOccurred/clockFinished),
+// 且检测到的实际帧率 (type=1 → 25fps) 覆盖 frameRate()
+void TestSyncClock::test_midiMTC_waitSignal_syncLostAfterGap() {
+    MidiMTCClock clk;
+    SyncClockConfig cfg; cfg.frameRate = 30; cfg.midiWaitSignal = true;
+    QVERIFY(clk.start(cfg));
+
+    QSignalSpy spyTick(&clk, &ISyncClock::frameTick);
+    QSignalSpy spyLost(&clk, &MidiMTCClock::syncLost);
+    QSignalSpy spyFinish(&clk, &ISyncClock::clockFinished);
+
+    // 等待阶段 2.5s 无信号: 不应超时 (与旧 timeout 语义区分)
+    QTest::qWait(2500);
+    QCOMPARE(spyLost.count(), 0);
+    QCOMPARE(spyFinish.count(), 0);
+    QVERIFY(clk.isRunning());
+
+    // 喂一帧 25fps (type=1): 1s 整 = 00:00:01:00
+    QList<quint8> qfs;
+    qfs.append((0x00 << 4) | 0x00);   // frame_ls = 0
+    qfs.append((0x00 << 4) | 0x01);   // frame_ms = 0
+    qfs.append((0x01 << 4) | 0x02);   // sec_ls = 1
+    qfs.append((0x00 << 4) | 0x03);   // sec_ms = 0
+    qfs.append((0x00 << 4) | 0x04);   // min_ls = 0
+    qfs.append((0x00 << 4) | 0x05);   // min_ms = 0
+    qfs.append((0x00 << 4) | 0x06);   // hour_ls = 0
+    qfs.append(((1 << 1) << 4) | 0x07);  // type=1 (25fps), hour_ms=0
+    for (auto q : qfs) clk.onMtcQuarterFrame(q);
+
+    QCOMPARE(spyTick.count(), 1);
+    QCOMPARE(clk.frameRate(), 25);   // 检测帧率覆盖配置占位值
+
+    // 之后再无消息 → >2s 判信号中断
+    QVERIFY2(spyLost.wait(3000), "收到帧后 >2s 无 quarter-frame 应触发 syncLost");
+    QVERIFY(!clk.isRunning());
+    QCOMPARE(spyFinish.count(), 0);  // 信号驱动模式不发 clockFinished (避免与旧超时语义混淆)
 
     clk.stop();
 }

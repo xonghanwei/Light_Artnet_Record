@@ -37,7 +37,10 @@
 class ISyncClock : public QObject {
     Q_OBJECT
 public:
-    explicit ISyncClock(QObject *parent = nullptr) : QObject(parent) {}
+    explicit ISyncClock(QObject *parent = nullptr) : QObject(parent) {
+        // 供跨线程队列连接使用
+        qRegisterMetaType<TimecodeFrame>("TimecodeFrame");
+    }
     ~ISyncClock() override = default;
 
     /** 实现类型标识 */
@@ -82,13 +85,19 @@ public:
     /** 配置的帧率 (某些实现内部会用自己的帧率) */
     virtual int frameRate() const = 0;
 
+    /** 当前素材名 (仅部分时间码源提供; 默认空) */
+    virtual QString materialName() const { return QString(); }
+    /** 当前素材索引 (-1 = 未提供) */
+    virtual int materialIndex() const { return -1; }
+
     /** 当前时间码 (SMPTE HH:MM:SS:FF), 非运行时返回零值 */
     TimeCode currentTimeCode() const {
         qint64 ts = currentTimestampUs();
         if (ts < 0) return TimeCode();
         int fps = frameRate();
         if (fps <= 0) fps = 30;
-        qint64 totalFrames = ts * fps / 1000000LL;
+        // 四舍五入到最近帧, 吸收 33333us 等量化误差, 避免时间码少一帧
+        qint64 totalFrames = (ts * fps + 500000LL) / 1000000LL;
         return TimeCode::fromTotalFrames(totalFrames, fps);
     }
 
@@ -124,6 +133,18 @@ signals:
      * @brief 状态文本 (日志/状态栏用)
      */
     void statusChanged(const QString &status);
+
+    /**
+     * @brief 素材上下文变化
+     * 由能携带素材名的时间码源发出 (ExternalTimecodeClock / UdpTimeCodeClock 等)
+     */
+    void materialChanged(const QString &material, int materialIndex);
+
+    /**
+     * @brief 完整时间码帧 (含来源/素材/序号上下文)
+     * 能提供完整上下文的源发出: ExternalTimecodeClock::submit / UdpTimeCodeClock 的 JSON、SysEx
+     */
+    void timecodeFrame(const TimecodeFrame &frame);
 };
 
 #endif // ISYNC_CLOCK_H

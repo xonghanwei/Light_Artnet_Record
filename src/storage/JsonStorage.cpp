@@ -210,9 +210,3 @@ bool JsonStorage::readNextFrame(StorageFrame &frame) {
     ++m_readCursor;
     return true;
 }
-
-bool JsonStorage::seekToFrame(qint64 frameIndex) {
-    if(!m_openedForRead) return false;
-    m_readCursor = qBound(0, int(frameIndex), m_framesArray.size());
-    return true;
-}

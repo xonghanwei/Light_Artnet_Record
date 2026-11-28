@@ -14,7 +14,6 @@ class MediaPlayerPanel;
 #include "sync/ISyncClock.h"
 #include "sync/SyncClockFactory.h"
 #include "sync/SyncTypes.h"
-#include "network/ArtNetReceiver.h"
 #include "output/OutputManager.h"
 #include "fileformat/ArtRecReader.h"
 #include "fileformat/ArtRecWriter.h"
@@ -33,6 +32,8 @@ class MediaPlayerPanel;
 #include <QLineEdit>
 #include <QPushButton>
 #include <QCheckBox>
+#include <QRadioButton>
+#include <QButtonGroup>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QTableWidget>
@@ -59,10 +60,11 @@ class NpuSource;
 // 协议输入/输出页面共享的 tab 数据结构
 struct ProtocolInputTab {
     ProtocolType type;
-    QString key;                       // "artnet" / "npu" / "dmx512" / "sacn" / "rdm" / "artrecfile"
+    QString key;                       // "artnet" / "npu" / "dmx512" / "sacn" / "artrecfile"
     IProtocolSource *source = nullptr;
 
     // UI 控件 (参数配置)
+    QRadioButton *radioRecSource = nullptr;  // "录制输入源"单选钮 (参数卡顶部, 选择入口)
     QLineEdit *editBindAddr = nullptr;
     QSpinBox  *spinPort     = nullptr;
     QLineEdit *editSerialPort = nullptr;
@@ -79,7 +81,7 @@ struct ProtocolInputTab {
     QLabel *lblUniverse  = nullptr;
     QLabel *lblTs        = nullptr;
     QLabel *lblDataHex   = nullptr;
-    QLabel *lblExtra     = nullptr;      // 附加统计 (RDM: DMX 包数 / sACN: 来源 CID)
+    QLabel *lblExtra     = nullptr;      // 附加统计 (sACN: 来源 CID)
 
     // 通道电平柱状图 (实时数据可视化)
     DmxChannelBars *bars = nullptr;
@@ -88,17 +90,11 @@ struct ProtocolInputTab {
     qint64 firstTsUs = 0;
     qint64 lastTsUs  = 0;
 
-    // Universe 通道峰值表 (协议无关)
-    QTableWidget *tblUniverses = nullptr;
-
     // 操作按钮
     QPushButton *btnStart = nullptr;
     QPushButton *btnStop  = nullptr;
 
     quint64 frameCount = 0;
-    quint64 dmxCount = 0;                // RDM: 同时收到的 DMX 包
-    quint64 otherCount = 0;              // RDM: 原始包总数
-    QHash<quint16, QByteArray> universePeaks; // universe → 每通道 max
 };
 
 struct ProtocolOutputTab {
@@ -107,11 +103,23 @@ struct ProtocolOutputTab {
     IProtocolSink *sink = nullptr;
 
     // UI 控件 (目标配置)
+    QRadioButton *radioFwdSource = nullptr;  // "转发输出源"单选钮 (参数卡顶部, 选择入口)
     QLineEdit *editRemoteAddr = nullptr;
     QSpinBox  *spinRemotePort = nullptr;
     QLineEdit *editSerialPort = nullptr;
     QSpinBox  *spinUniverse   = nullptr;  // sACN: 输出 Universe
     QSpinBox  *spinPriority   = nullptr;  // sACN: 优先级 (0-200)
+    // Art-Net 多目标转发列表 (仅 Art-Net tab): ip+端口; 录制转发时映射为引擎
+    // cfg.outputTargets 逐目标发送; 空列表回落当前"目标 IP/端口"单目标 (UI 层转发)
+    QTableWidget *tblTargets = nullptr;
+    QList<QPair<QString, int>> targets;
+
+    // DMX512 tab 专用: 多串口输出行 (域段分割, 每 COM 口 1 个 Universe; editSerialPort 恒为 null)
+    QSpinBox *spinDmxCount = nullptr;     // 输出端口数量 1-8
+    QWidget  *dmxRowsHost  = nullptr;     // 行容器 (rebuildDmxPortRows 按数量增删行)
+    QList<QCheckBox*>  dmxEnables{};        // 每行: dmx512 输出使能开关
+    QList<QComboBox*>  dmxPortCombos{};     // 每行: 可编辑串口下拉 (输入过滤 + 跨行去重)
+    QList<QSpinBox*>   dmxUniverseSpins{};  // 每行: 域编号 0-65535 (默认=行序号)
 
     // 实时显示控件
     QLabel *lblStatus     = nullptr;
@@ -129,6 +137,9 @@ struct ProtocolOutputTab {
     QPushButton *btnStop  = nullptr;
 
     quint64 sentCount = 0;
+
+    quint16 lastUniverse = 0;      // 最近一次发送的 Universe (仪表盘输出源卡显示)
+    QByteArray lastData;           // 最近一次发送帧 DMX 数据 (仪表盘数据预览)
 };
 
 // ===== 网络协议收发测试页 (Art-Net / NPU) 共享数据结构 =====
@@ -205,14 +216,17 @@ private slots:
     void onEngineFrameRecorded(qint64 frameIdx, qint64 tsUs);
     void onEngineFinished(qint64 frames, qint64 durationUs);
     void onEngineError(const QString &err);
-    void onArtNetDmxReceived(const ArtNetDmxFrame &frame);
+    // onArtNetDmxReceived 已删除: 引擎内置接收器不再用于 UI 录制,
+    // 输入源实时显示统一走 onInputSourceFrame (输入数据页 IProtocolSource 桥接)
     void onClockLooped(int cnt);
 
     void onStartClicked() override;
     void onStopClicked() override;
     void onResetClicked() override;
+    // 仪表盘"开始录制/停止录制" → RecorderEngine 生产录制管线
+    void onRecordStartClicked();
+    void onRecordStopClicked();
     void onBtnOpenFileClicked();
-    void onBtnPlayFileClicked();
 
     void tickUpdate();
     void updateNavIndicators();
@@ -232,7 +246,6 @@ private:
     // ===== 生产对象 =====
     RecorderEngine *m_engine  = nullptr;
     ISyncClock     *m_clock   = nullptr;
-    ArtNetReceiver *m_receiver = nullptr;
     OutputManager  *m_outputMgr = nullptr;
 
     // ===== 左侧导航 =====
@@ -242,41 +255,127 @@ private:
 
     // ===== 页面 1: 录制仪表盘 =====
     QWidget *buildPageDashboard();
+    // 录制引擎卡片: 输出文件 + Universe 列表 (开始/停止复用基类 m_btnStart/m_btnStop)
+    QLineEdit *m_editRecFile     = nullptr;
+    QLineEdit *m_editRecUniverse = nullptr;
+    // "时间码源配置"卡自身的启停按钮 (从局部变量提升为成员, 供启停流程切换可用性)
+    QPushButton *m_btnClkStart = nullptr;
+    QPushButton *m_btnClkStop  = nullptr;
+    QLabel *m_lblClockRecInfo  = nullptr;   // "时间码源配置"卡的录制状态回显 (与仪表盘共用引擎状态)
     QLabel *m_lblEngineState   = nullptr;
     QLabel *m_lblRecordFrames  = nullptr;
     QLabel *m_lblRecordSecs    = nullptr;
-    QLabel *m_lblClockType     = nullptr;
-    QLabel *m_lblClockFps      = nullptr;
-    QLabel *m_lblClockTs       = nullptr;
-    QLabel *m_lblClockFrameIdx = nullptr;
+    // 时间码/帧率/帧序号大数字显示卡已移除 (信息与录制引擎卡/时间码源配置卡重复)
     QLabel *m_lblArtNetStatus  = nullptr;
     QLabel *m_lblArtNetPort    = nullptr;
     QLabel *m_lblArtNetPkts    = nullptr;
     QLabel *m_lblLastUniverse  = nullptr;
     QLabel *m_lblLastUniverseData = nullptr;
     QLabel *m_lblOutputStatus  = nullptr;
+    QLabel    *m_lblFwdSent   = nullptr;
+    // ===== 仪表盘: 输入源 (下拉+接收控制) / 输出源 (单选卡) =====
+    // 输入源选择双入口: "输入数据"页各 tab 顶部"录制输入源"单选钮 + 仪表盘卡下拉
+    // (同一状态双向同步; 统一路径: 全部走输入页已启动的 IProtocolSource, 经
+    //  injectExternalInputFrame 注入引擎); m_grpInputSel 收纳各 tab 单选钮共享状态
+    QButtonGroup *m_grpInputSel = nullptr;   // 非独占组 (手动互斥, 支持再次点击取消选择)
+    QComboBox *m_cmbInputSrc = nullptr;      // 仪表盘输入源卡: 输入源下拉单选 (与输入页单选钮双向同步)
+    QPushButton *m_btnInputStart = nullptr;  // "开始接收" → 映射输入数据页选定 tab 的启动按钮
+    QPushButton *m_btnInputStop  = nullptr;  // "停止" → 映射输入数据页选定 tab 的停止按钮
+    // 输出源: 选择入口已移至"输出数据"页各卡片顶部的"转发输出源"单选钮
+    // (镜像输入源模式: 非独占组 + 手动互斥); 显式"无输出 (仅录制)"选项与 tab 同组
+    // (id=-1, 组内恒有选中: 取消 tab 选择自动回落无输出); 仪表盘卡下拉双入口同步
+    QButtonGroup *m_grpOutputSel = nullptr;  // 非独占组 (手动管理互斥, 支持取消选择)
+    QRadioButton *m_rbNoOutput = nullptr;    // "无输出 (仅录制)" (输出页 tab 上方小条, id=-1)
+    QComboBox *m_cmbOutputSrc = nullptr;     // 仪表盘输出源卡: 转发目标下拉单选 (与输出页单选钮双向同步)
+    QPushButton *m_btnOutputStart = nullptr; // "启动输出" → 映射输出数据页选定 tab 的启动按钮
+    QPushButton *m_btnOutputStop  = nullptr; // "停止" → 映射输出数据页选定 tab 的停止按钮
+    QLabel *m_lblOutPort = nullptr;          // 输出源卡: 端口/通道 (串口 或 目标IP:端口)
+    QLabel *m_lblOutLastUniverse = nullptr;  // 输出源卡: 最近发送 Universe
+    QLabel *m_lblOutDataHex = nullptr;       // 输出源卡: 最近发送帧前 16 字节 HEX 预览
+    // ===== 仪表盘: 文件重演卡 =====
+    QLineEdit *m_editReplayFile = nullptr;   // 重演文件 (.artrec) 路径
+    QPushButton *m_btnReplayBrowse = nullptr; // 重演文件"浏览…" (重演中随配置一同锁定)
+    QComboBox *m_cmbReplayOut = nullptr;     // 重演输出 (无/Art-Net/NPU/DMX512/sACN)
+    QLineEdit *m_editReplayUniverse = nullptr; // 重演域列表 (逗号分隔, 空=文件全部域)
+    QPushButton *m_btnReplayStart = nullptr; // 开始重演
+    QPushButton *m_btnReplayStop  = nullptr; // 停止重演
+    ProtocolOutputTab *m_replayOutTab = nullptr; // 重演发送目标 tab (nullptr=仅显示不发送)
+    QList<quint16> m_replayUniFilter;        // 重演域过滤 (空=不过滤)
+    bool m_replayBuiltinActive = false;      // 内建时钟模式重演进行中
+    QCheckBox   *m_chkReplayExtClock = nullptr; // "采用当前时间源" (勾选=时间码步进, 否则内建时钟)
+    QCheckBox   *m_chkReplayLiveOut  = nullptr; // "实时数据输出" (播放帧写入"实时输出"页, 与重演输出无关)
+    QCheckBox   *m_chkReplayLiveIn   = nullptr; // "实时输入数据" (勾选: 重演帧同时写入"实时输入"页, 文件当输入源)
+    ArtRecReader m_replayReader;             // "当前时间源"模式读取器 (内建时钟模式走输入页 ArtRecFile 源)
+    bool m_replayExtActive = false;          // 时间源模式重演进行中 (onClockTick 驱动)
+    qint64 m_replayExtFrame = -1;            // 时间源模式当前文件帧号 (进度回显)
+    ProtocolType m_replayPrevOutSrc = ProtocolType::Unknown; // 重演开始前输出源选择 (停止重演时恢复)
+    bool m_replayOutFollowed = false;       // 重演已开始且输出源已跟随 (结束统一恢复的触发标记)
+    qint64 m_replayTsUs = -1;                // 重演当前时间戳 (SMPTE 显示)
+    qint64 m_replayFrameIdx = -1;            // 重演当前帧序号 (显示)
+    QLabel *m_lblReplayState = nullptr;      // 重演状态 badge (空闲/重演中)
+    QLabel *m_lblReplayInfo  = nullptr;      // 重演进度信息 (帧号/fps)
+    QLabel *m_lblReplayTs    = nullptr;      // 重演 SMPTE 时间码
+    QLabel *m_lblReplayFrame = nullptr;      // 重演帧序号
+    QLabel *m_lblReplayFileInfo = nullptr;   // 重演文件信息 (帧率/时长/总帧数, 选中文件后回显)
+    void refreshReplayFileInfo();            // 读取 .artrec 头刷新文件信息行
+    void replayExtStep(qint64 tsUs);         // 每个时间码 tick 推进一帧喂给 ArtRecFile 输入 tab
+    void refreshReplayUi();                  // 重演按钮可用性 + 状态回显同步 (含内建模式播完自动复位)
+    // 重演专用时钟: 勾选"采用当前时间源"但时间源未运行时, 按重演文件帧率逐帧推进重演
+    // (不启动录制 — 时间码源配置卡按键 = 录制一体, 代点会引入输出文件/输入源等无关校验)
+    QTimer *m_replayClockTimer = nullptr;
+    qint64  m_replayClockFrame = 0;
+    int     m_replayClockFps   = 30;
+    void startReplayOwnClock();
+    void stopReplayOwnClock();
+    // 桥接状态: 每 Universe 最新帧缓存 (转发取样) + 外部输入统计
+    QHash<quint16, QByteArray> m_recInputCache;
+    QList<quint16> m_recUniverses;          // 本次录制的 Universe 列表 (转发过滤)
+    quint64 m_extInputPktCount = 0;         // 外部输入源帧计数 (仪表盘信息行显示)
+    ProtocolOutputTab *m_recFwdTab = nullptr;  // 录制中选定的输出 Tab (nullptr=不转发)
+    bool    m_fwdSinkAutoStarted = false;   // Sink 由录制自动启动 → 停录时停掉 (手动启动的不动)
+    bool    m_fwdEngineMode = false;        // Art-Net 多目标: 引擎侧 OutputManager 转发 (非 UI 层单 Sink)
+    quint64 m_fwdSentCount = 0;             // 本次录制已转发包数
+    ProtocolType selectedInputSource() const;    // Unknown = 未选择 (选择入口在输入页各卡片)
+    ProtocolType selectedOutputSource() const;   // Unknown = 无输出 (仅录制, 不转发)
+    void addFwdSourceRadio(ProtocolOutputTab *data, QFormLayout *form); // 参数卡顶部"转发输出源"单选钮
+    void addOutputBlackoutRow(ProtocolOutputTab *data, QFormLayout *form); // 输出 tab 参数卡"黑场"按钮行
+    void outputBlackout(ProtocolOutputTab *data);                      // 黑场: 经运行中输出接口发 512 通道全 0
+    void appendArtNetTargetRow(ProtocolOutputTab *tab, int idx);        // 目标列表新增一行 (#序号|ip:port|0)
+    void refreshArtNetTargetsSent();                                    // 录制中刷新目标列表"已发送"列
+    void onFwdSourceRadioClicked(ProtocolType type);                 // 选中/取消选择转发目标 (取消→回落无输出)
+    void onNoOutputRadioClicked();                                   // 选中"无输出 (仅录制)"
+    void applyOutputSourceSelection();                               // 三态禁用规则统一应用
+    void setSelectedOutputSource(ProtocolType type);                 // 程序化换输出源 (重演联动: 选中/回落"无输出")
+    void addRecSourceRadio(ProtocolInputTab *data, QFormLayout *form); // 参数卡顶部"录制输入源"单选钮
+    void onInputSourceRadioClicked(ProtocolType type);                 // 选中/取消选择输入源
+    void applyInputSourceSelection();                                  // 三态禁用规则统一应用
+    void refreshInputSourceStatus();             // 输入源选择/状态变化时刷新信息行
+    void refreshOutputSourceStatus();            // 输出源选择变化时刷新状态行
+    void noteOutputSentFrame(ProtocolOutputTab *tab, quint16 universe,
+                             const QByteArray &dmx); // 记录最近发送帧 → 仪表盘输出源卡信息行
+    void onInputSourceFrame(ProtocolType type, const LightFrame &f); // 选定外部输入源帧桥接
+    void forwardRecordedFrame(qint64 frameIndex, qint64 timestampUs);// 每录制帧转发最新帧给选定 Sink
 
     // ===== 页面 2: 时间码源 =====
-    QWidget *buildPageSyncClock();
+    void integrateClockCards(QGridLayout *root);  // 时间码源卡片并入仪表盘栅格 (原独立页已合并, 仅布局调整)
     QComboBox *m_cmbClockType  = nullptr;
     QSpinBox  *m_spinFps       = nullptr;
-    QSpinBox  *m_spinArtNetPort = nullptr;
-    QLineEdit *m_editBindAddr  = nullptr;
-    QLineEdit *m_editMediaFile = nullptr;
-    QPushButton *m_btnBrowseMedia = nullptr;
-    QCheckBox *m_chkLoopOnEnd = nullptr;
+    // 仪表盘"录制引擎"卡的 Art-Net 接收端口/绑定地址行已删除:
+    // UI 录制输入统一走"输入数据"页源 (含 Art-Net), 接收参数由该页 Art-Net tab 承担
 
     // 时间码源只能单选: 按当前源显示对应的配置组
-    QWidget   *m_grpClockTimer  = nullptr;   // Internal Timer: 帧率
-    QWidget   *m_grpClockArtNet = nullptr;   // ArtNet TimeCode: 绑定地址/端口
-    QWidget   *m_grpClockMidi   = nullptr;   // MIDI MTC: 设备/通道
-    QWidget   *m_grpClockFile   = nullptr;   // Timecode/Video/Audio: 文件/循环
-    QComboBox *m_cmbMidiDevice  = nullptr;   // 本地 MIDI 输入设备列表
-    QPushButton *m_btnRefreshMidi = nullptr;
-    QSpinBox  *m_spinMidiChannel = nullptr;
-    QCheckBox *m_chkFileRateHeader = nullptr;
+    // (ArtNet TimeCode / Timecode File 源已从 UI 移除; MIDI 源仅输入/输出端口两项)
+    QWidget   *m_grpClockTimer  = nullptr;   // Internal Timer: 帧率 (唯一可手动设置帧率的源)
+    QWidget   *m_grpClockMidi   = nullptr;   // MIDI Time Code: 输入端口 + 同步输出端口
+    QComboBox *m_cmbMidiIn      = nullptr;   // MIDI 输入端口 (WinMM 枚举)
+    QComboBox *m_cmbMidiOut     = nullptr;   // MIDI 输出端口 (同步输出转发目标)
+    QCheckBox *m_chkMidiThru    = nullptr;   // "同步输出" 勾选: MTC 原样转发到输出端口
+    // 音视频时间码源: 媒体文件行 (单向同步: 本页路径确定 → 播放器跟随加载; 播放器"打开"不回写本页)
+    QWidget   *m_grpClockFile   = nullptr;
+    QLineEdit *m_editMediaFile  = nullptr;   // 时间码源媒体文件路径
+    QPushButton *m_btnBrowseMedia = nullptr; // 浏览按钮 (按当前类型过滤)
     void updateClockConfigRows();
-    void refreshMidiDevices();
+    void syncMediaFileToPlayer();   // 单向同步: 时间码源"媒体文件"确定 → 播放器加载同一文件
 
     // ---- 配置文件 (ui_config.json, 与 exe 同目录) ----
     QString uiConfigPath() const;
@@ -284,37 +383,19 @@ private:
     void saveUiConfig();
     void closeEvent(QCloseEvent *ev) override;   // 关窗时自动保存配置
 
-    // 时间码源页右侧"实时时间码显示"大数字
-    QLabel *m_lblClockBigTs    = nullptr;
-    QLabel *m_lblClockBigFrame = nullptr;
-    QLabel *m_lblClockBigTc    = nullptr;
-    QLabel *m_lblClockBigFps   = nullptr;
-    QLabel *m_lblClockBigFrameCount = nullptr;   // 当前帧数
-    QLabel *m_lblClockBigTotalFrames = nullptr;  // 总帧数
-    void updateClockDisplay(qint64 tsUs, qint64 frameIdx, int fps);
+    // 仪表盘"实时时间码显示"大数字卡片 (纯显示, 由时钟 tick / 引擎节拍驱动)
+    QLabel *m_lblClockBigTs    = nullptr;   // 时间戳 (us)
+    QLabel *m_lblClockBigFrame = nullptr;   // 帧序号
+    QLabel *m_lblClockBigTc    = nullptr;   // SMPTE 时间码 (由 tsUs+帧率换算)
+    QLabel *m_lblClockBigFps   = nullptr;   // 实际帧率
+    QLabel *m_lblClockBigType  = nullptr;   // 时间码源类型名 (badge)
+    QLabel *m_lblClockBigState = nullptr;   // 录制状态 (badge, 随 onEngineStateChanged)
+    void updateClockDisplay(qint64 tsUs, qint64 frameIdx, int fps,
+                            SyncClockType type = SyncClockType::Unknown);
 
-    // ---- 音视频时间码: 媒体播放器 + 音频波形 ----
+    // ---- 音视频时间码: 媒体播放器 (仪表盘列3, 录制启停联动) + 音频波形 ----
     QWidget *m_grpMediaPlayer = nullptr;
     MediaPlayerPanel *m_mediaPlayer = nullptr;
-    QSpinBox *m_spinFileFps = nullptr;       // 音视频文件的时码帧率
-    QTimer   *m_playerClockTimer = nullptr;  // FFmpeg 不可用时用播放位置驱动时码
-    bool      m_usingPlayerClock = false;
-    void onPlayerClockTick();
-
-    // ---- 内建 MTC 模拟发送 (测试 MIDI 输入链路, 不依赖外部工具) ----
-    QComboBox   *m_cmbMidiOut   = nullptr;
-    QPushButton *m_btnMtcSend   = nullptr;
-    QSpinBox    *m_spinMtcH     = nullptr;
-    QSpinBox    *m_spinMtcM     = nullptr;
-    QSpinBox    *m_spinMtcS     = nullptr;
-    QSpinBox    *m_spinMtcF     = nullptr;
-    QTimer      *m_mtcTimer     = nullptr;
-    void *m_midiOutHandle       = nullptr;   // WinMM HMIDIOUT
-    quint8 m_mtcQfIndex         = 0;
-    int  m_mtcHour = 0, m_mtcMin = 0, m_mtcSec = 0, m_mtcFrame = 0;
-    void refreshMidiOutDevices();
-    void toggleMtcSimulation();
-    void onMtcSimTick();
 
     // ===== 页面: sACN / RDM 测试 =====
     QWidget *buildPageRdmTest();
@@ -547,6 +628,60 @@ private:
     int        m_brRxLogSuppressed = 0;     // 当前秒被限流抑制的行数
     QByteArray   m_brLastDmx;
 
+    // ===== 页面: sACN (E1.31) → DMX512 转换测试 (最多 8 路串口输出) =====
+    QWidget *buildPageSacnToDmx();
+    void refreshSacnToDmxPorts();
+    void startSacnToDmx();
+    void stopSacnToDmx();
+    void onSacnToDmxDatagram();
+    void tickSacnToDmxBatch();     // 统一节拍: 批量非阻塞写全部脏端口
+    void sendSacnLoopbackTest();   // 回环自测: 自发一帧合法 E1.31 包到 127.0.0.1:5568
+
+    enum { kSacnToDmxOuts = 8 };
+    // 每路输出: 启用 + 串口 + 起始 Universe + 覆盖域数, 运行期各自持有 Dmx512Sender
+    struct SacnToDmxOutput {
+        QCheckBox    *chkEnabled = nullptr;
+        QComboBox    *cmbPort    = nullptr;
+        QSpinBox     *spinStart  = nullptr;
+        QSpinBox     *spinSpan   = nullptr;
+        QLabel       *lblSent    = nullptr;
+        int           slot       = -1;        // DmxSyncGroup 同步槽位 (-1 = 未启用/打开失败)
+        QByteArray    frame;                  // 最新待发送 512 通道 (收到包只更新缓存)
+        bool          dirty = false;          // 有新数据待节拍发送
+        qint64        arrivedUs = 0;          // 帧到达时刻 (ms*1000, 延迟统计)
+    };
+
+    QLineEdit   *m_sbrListenIp    = nullptr;   // 绑定接收 sACN 包的本地 IP
+    QSpinBox    *m_sbrListenPort  = nullptr;
+    QComboBox   *m_sbrBreakMode   = nullptr;   // 串口输出 BREAK 方式: 自动检测/硬件Break/0x00字节法/无Break
+    QCheckBox   *m_sbrFeedOut     = nullptr;   // 转换结果写入实时输出页
+    QCheckBox   *m_sbrFeedIn      = nullptr;   // 接收数据写入实时输入页
+    QPushButton *m_btnSbrToggle   = nullptr;
+    QLabel      *m_lblSbrState    = nullptr;
+    QLabel      *m_lblSbrRxFrames = nullptr;
+    QLabel      *m_lblSbrTxFrames = nullptr;   // 全部输出行发送帧合计
+    QLabel      *m_lblSbrDropped  = nullptr;
+    QLabel      *m_lblSbrLastUni  = nullptr;
+    QLabel      *m_lblSbrLatency  = nullptr;
+    QLabel      *m_lblSbrCh1      = nullptr;
+    QUdpSocket  *m_sbrSocket      = nullptr;
+    QTimer      *m_sbrTickTimer   = nullptr;   // 23ms 统一发送节拍 (~43Hz)
+    SacnToDmxOutput m_sbrOuts[kSacnToDmxOuts];
+    DmxSyncGroup    m_sbrGroup;                // 多线程绝对时刻同步发送组 (每口一个 worker)
+    quint64      m_sbrRxCount     = 0;
+    quint64      m_sbrDropCount   = 0;
+    qint64       m_sbrLastLatencyUs = 0;
+    quint16      m_sbrLastUni     = 0;
+    QSet<quint16> m_sbrLoggedUnis;          // 已输出过解码日志的 Universe (每域仅一次)
+    QSet<quint16> m_sbrDropUnis;            // 已输出过"无匹配串口段"日志的 Universe (每域仅一次)
+    QCheckBox *m_sbrLogAllRx = nullptr;     // 记录所有入包原始 HEX (限流 30 行/秒)
+    qint64     m_sbrRxLogWinMs = 0;         // 入包日志限流窗口起始
+    int        m_sbrRxLogThisSec = 0;       // 当前秒已打印行数
+    int        m_sbrRxLogSuppressed = 0;    // 当前秒被限流抑制的行数
+    QByteArray   m_sbrLastDmx;
+    QByteArray   m_sbrCid;                  // 回环自测包 CID (随机生成一次)
+    quint8       m_sbrTestSeq = 0;          // 回环自测包序号
+
     // ===== 页面: DMX512 → Art-Net 转换测试 (最多 8 路串口输入) =====
     QWidget *buildPageDmxToArt();
     void refreshD2aPorts();
@@ -613,7 +748,13 @@ private:
     };
 
     QLineEdit   *m_np2dListenIp   = nullptr;
+    QLineEdit   *m_np2dConsoleIp  = nullptr;   // MA-Net2 模式: 目标控台 IP (留空=从首个控台包自学)
+    QLineEdit   *m_np2dDevName    = nullptr;   // MA-Net2 模式: 模拟 NPU 设备名 (Presence 69 起)
+    QLineEdit   *m_np2dPairPw     = nullptr;   // MA-Net2 模式: 配对密码 (留空=无密码, 密钥=MD5)
+    QLineEdit   *m_np2dMac        = nullptr;   // MA-Net2 模式: 模拟 NPU MAC (留空=用网卡真实 MAC;
+                                               // onPC 同机时与控台共用网卡 MAC 会撞身份, 须用虚拟 MAC)
     QSpinBox    *m_np2dListenPort = nullptr;
+    QComboBox   *m_np2dBreakMode  = nullptr;   // 串口输出 BREAK 方式: 硬件Break/0x00字节法/无Break
     QCheckBox   *m_np2dFeedOut    = nullptr;   // 转换结果写入实时输出页
     QCheckBox   *m_np2dFeedIn     = nullptr;   // 接收数据写入实时输入页
     QCheckBox   *m_np2dLogRx      = nullptr;   // 记录监听端口所有入包原始 HEX (诊断)
@@ -637,9 +778,8 @@ private:
     QComboBox   *m_cmbNp2dProto   = nullptr;   // 模式: 简化 NPU / Ma-Net2
     QLabel      *m_lblNp2dManetInfo = nullptr; // 握手/心跳/订阅/请求-应答统计
     class MaNet2Source *m_np2dManet = nullptr;
-    void startManet2ConsoleSim();              // ARTNET_UI_MANET2_SIM 自测: 脚本化控制台序列
 
-    // ===== 页面 3: 输入数据 (QTabWidget: ArtNet / DMX512 / NPU / RDM / ArtRecFile) =====
+    // ===== 页面 3: 输入数据 (QTabWidget: ArtNet / DMX512 / NPU / ArtRecFile) =====
     QWidget *buildPageInputData();
     QTabWidget *m_inputTabs = nullptr;
     QMap<ProtocolType, ProtocolInputTab*> m_inputTabsData;
@@ -648,13 +788,12 @@ private:
     QWidget *buildInputTabDmx512(ProtocolInputTab *data);
     QWidget *buildInputTabNpu(ProtocolInputTab *data);
     QWidget *buildInputTabSacn(ProtocolInputTab *data);
-    QWidget *buildInputTabRdm(ProtocolInputTab *data);
     QWidget *buildInputTabArtRecFile(ProtocolInputTab *data);
 
     void startInputTab(ProtocolInputTab *tab);
     void stopInputTab(ProtocolInputTab *tab);
 
-    // ===== 页面 4: 输出数据 (QTabWidget: ArtNet / DMX512 / NPU / sACN / RDM) =====
+    // ===== 页面 4: 输出数据 (QTabWidget: ArtNet / DMX512 / NPU / sACN) =====
     QWidget *buildPageOutputData();
     QTabWidget *m_outputTabs = nullptr;
     QMap<ProtocolType, ProtocolOutputTab*> m_outputTabsData;
@@ -663,13 +802,15 @@ private:
     QWidget *buildOutputTabDmx512(ProtocolOutputTab *data);
     QWidget *buildOutputTabNpu(ProtocolOutputTab *data);
     QWidget *buildOutputTabSacn(ProtocolOutputTab *data);
-    QWidget *buildOutputTabRdm(ProtocolOutputTab *data);
+
 
     void startOutputTab(ProtocolOutputTab *tab);
     void stopOutputTab(ProtocolOutputTab *tab);
 
-    // RDM 输入用生产 ArtNetReceiver (ArtRDM 0x6000)
-    ArtNetReceiver *m_rdmReceiver = nullptr;
+    // DMX512 输出 tab 多串口行管理 (仅 key=="dmx512" 的 tab 使用)
+    void rebuildDmxPortRows(ProtocolOutputTab *tab);      // 按数量增删行, 尽量保留已填值
+    void refreshDmxPortDupes(ProtocolOutputTab *tab);     // 跨行禁用同名串口项
+    QString dmxOutputSummary(const ProtocolOutputTab *tab) const; // "COM3→u0 COM4→u1" (仪表盘回显)
 
     // ===== 页面 5: 转发输出 / 老页面保留 =====
     QWidget *buildPageOutput();
@@ -695,7 +836,6 @@ private:
     QLabel *m_lblBuildType   = nullptr;
     QLabel *m_lblPlatform   = nullptr;
     QLabel *m_lblAppVersion  = nullptr;
-    QLabel *m_lblClockCount  = nullptr;
 
     // ===== 通用辅助 =====
     QFrame *createCard(const QString &title, QWidget *content);
@@ -748,7 +888,6 @@ private:
     int m_liveOutPageIdx = 0;
 
     int   m_tickCount       = 0;
-    int   m_dmxPacketCount  = 0;
     qint64 m_startWallUs    = 0;
 
     // ===== 测试页周期任务 (每个任务独立 QTimer, 始终运行, 与当前页无关) =====

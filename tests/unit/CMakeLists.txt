@@ -29,6 +29,11 @@ set(OUTPUT_SOURCES
 set(FILEFORMAT_SOURCES
     ${ARTNET_SRC_ROOT}/fileformat/ArtRecWriter.cpp
     ${ARTNET_SRC_ROOT}/fileformat/ArtRecReader.cpp
+    ${ARTNET_SRC_ROOT}/fileformat/FrameFileBase.cpp
+    ${ARTNET_SRC_ROOT}/fileformat/ArtNetFrameFormat.cpp
+    ${ARTNET_SRC_ROOT}/fileformat/Dmx512FrameFormat.cpp
+    ${ARTNET_SRC_ROOT}/fileformat/SacnFrameFormat.cpp
+    ${ARTNET_SRC_ROOT}/fileformat/FileFormatFactory.cpp
 )
 
 set(STORAGE_SOURCES
@@ -53,6 +58,7 @@ set(PROTOCOL_SOURCES
     # Source 实现 (ProtocolFactory::createSource 需要 new 这些)
     ${ARTNET_SRC_ROOT}/protocol/sources/ArtNetSource.cpp
     ${ARTNET_SRC_ROOT}/protocol/sources/NpuSource.cpp
+    ${ARTNET_SRC_ROOT}/protocol/sources/MaNet2Source.cpp
     ${ARTNET_SRC_ROOT}/protocol/sources/Dmx512Source.cpp
     ${ARTNET_SRC_ROOT}/protocol/sources/ArtRecFileSource.cpp
     # Sink 实现 (ProtocolFactory::createSink 需要 new 这些)
@@ -72,6 +78,13 @@ set(PROTOCOL_SOURCE_DEPS
 
 # 同步抽象层: ISyncClock + 4 个时钟实现 + Factory
 # VideoFileClock/AudioFileClock 依赖 FFmpegDecoder, 当前没装 FFmpeg, 先排除
+# MIDI 输入平台实现 (WinMM / ALSA 源文件内部各自 #ifdef, 两平台可同时列入)
+set(MIDI_SOURCES
+    ${ARTNET_SRC_ROOT}/sync/midi/MidiInputFactory.cpp
+    ${ARTNET_SRC_ROOT}/sync/midi/MidiInputWinMM.cpp
+    ${ARTNET_SRC_ROOT}/sync/midi/MidiInputAlsa.cpp
+)
+
 set(SYNC_SOURCES
     ${ARTNET_SRC_ROOT}/sync/SyncTypes.h
     ${ARTNET_SRC_ROOT}/sync/ISyncClock.cpp
@@ -80,6 +93,9 @@ set(SYNC_SOURCES
     ${ARTNET_SRC_ROOT}/sync/clocks/ArtNetTimeCodeClock.cpp
     ${ARTNET_SRC_ROOT}/sync/clocks/MidiMTCClock.cpp
     ${ARTNET_SRC_ROOT}/sync/clocks/TimecodeFileClock.cpp
+    ${ARTNET_SRC_ROOT}/sync/clocks/UdpTimeCodeClock.cpp
+    ${ARTNET_SRC_ROOT}/sync/clocks/ExternalTimecodeClock.cpp
+    ${MIDI_SOURCES}
     ${CORE_SOURCES}
 )
 # FFmpeg 启用时 SyncClockFactory 会引用 VideoFileClock/AudioFileClock,
@@ -134,7 +150,8 @@ function(add_unit_test name)
     # 自动注册到 ctest
     add_test(NAME ${name} COMMAND ${name})
 
-    # Windows: MidiMTCClock 使用 WinMM, 网络测试使用 Winsock
+    # Windows: MIDI 用 WinMM, 网络测试用 Winsock
+    # Linux:   MIDI 用 ALSA (根 CMakeLists 已全局 link_libraries)
     if(WIN32)
         target_link_libraries(${name} PRIVATE ws2_32 winmm)
     endif()
@@ -160,6 +177,21 @@ add_unit_test(TestArtRecFormat
         ${CORE_SOURCES}
 )
 
+# ============ Phase 2b: 文件格式抽象层 (v2 容器 / v1 只读 / 批量读) ============
+set(FRAMEFILE_SOURCES
+    ${FILEFORMAT_SOURCES}
+    ${CORE_SOURCES}
+)
+add_unit_test(TestFrameFile EXTRA_SOURCES ${FRAMEFILE_SOURCES})
+
+# SDK 批量读取: 与 DLL/SO 同目录输出, 确保 Windows 能加载 artnet_sdk.dll
+add_unit_test(TestSdkReadFrames EXTRA_SOURCES ${FRAMEFILE_SOURCES})
+target_include_directories(TestSdkReadFrames PRIVATE ${CMAKE_SOURCE_DIR}/sdk/include)
+target_link_libraries(TestSdkReadFrames PRIVATE artnet_sdk)
+set_target_properties(TestSdkReadFrames PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+)
+
 # ============ Phase 3: 协议 Source 层测试 (UDP 自环) ============
 add_unit_test(TestProtocolSources EXTRA_SOURCES ${PROTOCOL_SOURCE_DEPS})
 
@@ -183,6 +215,15 @@ set(ENGINE_SOURCES
     ${STORAGE_SOURCES}
 )
 add_unit_test(TestRecorderEngine EXTRA_SOURCES ${ENGINE_SOURCES})
+
+# ============ Phase 5b: DMX512 硬件不足降级 ============
+add_unit_test(TestOutputDegrade EXTRA_SOURCES
+    ${ARTNET_SRC_ROOT}/output/OutputManager.cpp
+    ${ARTNET_SRC_ROOT}/protocol/IProtocolSink.cpp
+    ${ARTNET_SRC_ROOT}/protocol/sinks/NpuSink.cpp
+    ${OUTPUT_SOURCES}
+    ${CORE_SOURCES}
+)
 
 # ============ Phase 6: Bug 回归测试 ============
 # 覆盖 v1.2 修复的 8 个关键 Bug, 确保不复发
@@ -226,3 +267,73 @@ set(SYNC_INTEG_SOURCES
     ${ENGINE_SOURCES}
 )
 add_unit_test(TestSyncClockIntegration EXTRA_SOURCES ${SYNC_INTEG_SOURCES})
+
+# ============ Phase 11: 文件重演逻辑测试 ============
+# 仪表盘"文件重演"卡两条路径契约: 内建时钟 (ArtRecFileSource 末尾自动停) +
+# 当前时间源步进 (ArtRecReader 逐帧读取/域映射/域过滤/重开回卷)
+add_unit_test(TestFileReplay EXTRA_SOURCES ${PROTOCOL_SOURCE_DEPS})
+
+# ============ Phase 12: MA-Net2 真实协议离线解析测试 ============
+# 基于 cap.pcapng 抓包提取的样本 (tests/data/manet2_capture.bin):
+# 48B 头解析 / Presence 设备名 / SessionInfo show 名 / 0x0092 DMX 块提取 / buildPresence 往返
+add_unit_test(TestMaNet2 EXTRA_SOURCES ${PROTOCOL_SOURCE_DEPS})
+target_compile_definitions(TestMaNet2 PRIVATE
+    MANET2_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data/manet2_capture.bin")
+
+# ============ Phase 13: DMX512 多串口复合 Sink 域段路由逻辑测试 ============
+# DmxMultiSink 为 UI 本地实现 (tests/ui/demos), 本测试只覆盖不依赖真实串口的纯逻辑:
+#   - findRouteIndex 路由键 (启用 + 端口非空 + universe 匹配)
+#   - start 全部失败 / 全禁用路径
+#   - stop 幂等
+#   - sendFrame / sendFrameToAll 在未运行态安全返回
+set(DMXMULTI_SOURCES
+    ${CMAKE_SOURCE_DIR}/tests/ui/demos/DmxMultiSink.cpp
+    ${ARTNET_SRC_ROOT}/protocol/IProtocolSink.cpp
+    ${ARTNET_SRC_ROOT}/protocol/sinks/Dmx512Sink.cpp
+    ${OUTPUT_SOURCES}
+    ${CORE_SOURCES}
+)
+add_unit_test(TestDmxMultiSink EXTRA_SOURCES ${DMXMULTI_SOURCES})
+target_include_directories(TestDmxMultiSink PRIVATE
+    ${CMAKE_SOURCE_DIR}/tests/ui/demos)
+
+# ============ Phase 14: LATCU UDP 时间码时钟测试 ============
+# 报文解析 (合法/短包/magic 错/越界) + 真实 UDP 收包换算 + 非法包丢弃
+add_unit_test(TestUdpTimeCode EXTRA_SOURCES
+    ${ARTNET_SRC_ROOT}/sync/ISyncClock.cpp
+    ${ARTNET_SRC_ROOT}/sync/clocks/UdpTimeCodeClock.cpp
+    ${CORE_SOURCES}
+)
+
+# ============ Phase 14b: 外部推送时间码时钟 (信号-槽公共接口) ============
+add_unit_test(TestExternalClock EXTRA_SOURCES
+    ${ARTNET_SRC_ROOT}/sync/ISyncClock.cpp
+    ${ARTNET_SRC_ROOT}/sync/clocks/ExternalTimecodeClock.cpp
+    ${CORE_SOURCES}
+)
+
+# ============ Phase 15: SDK 传输控制 / 播放列表 C API 测试 ============
+# 直接链接 artnet_sdk (需 BUILD_SDK=ON), 覆盖 play/pause/stop/seek、
+# 播放器事件桥接、节目循环切换、中文文件名匹配与按名称选择
+function(add_sdk_test name)
+    add_executable(${name} ${name}.cpp)
+    target_include_directories(${name} PRIVATE ${CMAKE_SOURCE_DIR}/sdk/include)
+    target_link_libraries(${name} PRIVATE Qt5::Test Qt5::Core Qt5::Network artnet_sdk)
+    add_dependencies(${name} artnet_sdk)
+    set_target_properties(${name} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests/bin)
+    # Windows 需把 artnet_sdk.dll 放到测试可执行文件旁
+    if(WIN32)
+        add_custom_command(TARGET ${name} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:artnet_sdk> $<TARGET_FILE_DIR:${name}>)
+    endif()
+    add_test(NAME ${name} COMMAND ${name})
+endfunction()
+
+if(BUILD_SDK)
+    add_sdk_test(TestTransport)
+    add_sdk_test(TestPlaybackUniverseFilter)
+else()
+    message(STATUS "BUILD_SDK=OFF: 跳过 TestTransport (依赖 artnet_sdk)")
+endif()

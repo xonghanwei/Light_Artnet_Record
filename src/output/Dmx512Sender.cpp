@@ -252,6 +252,10 @@ bool Dmx512Sender::sendFrame(const QByteArray &channels) {
     return true;
 }
 
+void Dmx512Sender::blackout() {
+    sendFrame(QByteArray(ArtNet::DMX_CHANNEL_COUNT, '\0'));
+}
+
 void Dmx512Sender::setBreakMode(int mode) {
     m_breakMode = mode;
 }
@@ -363,6 +367,54 @@ QStringList Dmx512Sender::availablePorts() {
     return result;
 }
 
+QString Dmx512Sender::detectUsbChip(const QString &portName, int *suggestedBreakMode) {
+    const auto infos = QSerialPortInfo::availablePorts();
+    for (const QSerialPortInfo &info : infos) {
+        if (info.portName().compare(portName, Qt::CaseInsensitive) != 0) continue;
+        const quint16 vid = info.hasVendorIdentifier() ? info.vendorIdentifier() : 0;
+        const quint16 pid = info.hasProductIdentifier() ? info.productIdentifier() : 0;
+        QString chip;
+        int mode = 1;   // 未知芯片保守取波特率模拟 (SETBREAK 线上效果不可保证)
+        switch (vid) {
+        case 0x0403:    // FTDI: USB-DMX 界面盒 (Enttec/DMXKing/MA) 主流芯片, SETBREAK 可靠
+            switch (pid) {
+            case 0x6001: chip = QStringLiteral("FTDI FT232R/FT245R"); break;
+            case 0x6010: chip = QStringLiteral("FTDI FT232H"); break;
+            case 0x6011: chip = QStringLiteral("FTDI FT2232H"); break;
+            case 0x6014: chip = QStringLiteral("FTDI FT230X"); break;
+            case 0x6015: chip = QStringLiteral("FTDI FT231X"); break;
+            default:     chip = QStringLiteral("FTDI"); break;
+            }
+            mode = 0;
+            break;
+        case 0x10C4:    // Silicon Labs CP210x: 驱动实现 SETBREAK
+            chip = QStringLiteral("Silicon Labs CP210x");
+            mode = 0;
+            break;
+        case 0x1A86:    // WCH CH340/341: 驱动 break 支持不一 (旧 ch341 忽略), 模拟最稳
+            chip = (pid == 0x5523) ? QStringLiteral("WCH CH341")
+                                    : QStringLiteral("WCH CH340");
+            mode = 1;
+            break;
+        case 0x067B:    // Prolific PL2303: SETBREAK 返回成功但线上无 break
+            chip = QStringLiteral("Prolific PL2303");
+            mode = 1;
+            break;
+        default:
+            QString m = info.manufacturer();
+            if (m.trimmed().isEmpty()) m = info.description();
+            chip = m.trimmed().isEmpty() ? QStringLiteral("(未知 USB 串口芯片)") : m;
+            mode = 1;
+            break;
+        }
+        chip += QString(" (%1:%2)").arg(vid, 4, 16, QChar('0')).arg(pid, 4, 16, QChar('0'));
+        if (suggestedBreakMode) *suggestedBreakMode = mode;
+        return chip;
+    }
+    if (suggestedBreakMode) *suggestedBreakMode = 1;
+    return QStringLiteral("(端口不存在)");
+}
+
 // ============================================================
 // DmxSyncGroup — 多端口 BREAK 绝对时刻同步发送组
 // ============================================================
@@ -420,14 +472,23 @@ protected:
         QObject::connect(&poll, &QTimer::timeout, [this, sender, &seen]() {
             if (m_quit) { quit(); return; }
             QByteArray frame;
+            quint64 gen = 0;
+            quint64 targetUs = 0;
             {
                 QMutexLocker locker(&m_mtx);
                 if (m_gen == seen) return;   // 无新帧
-                seen = m_gen;
+                gen = m_gen;
                 frame = m_frame;
+                targetUs = m_targetUs;
             }
-            if (sender->sendFrameAsync(frame))
+            // 未到目标时刻先不发, 下个 1ms 节拍再看; 各端口因此按同一 targetUs 起发
+            if (targetUs != 0 && DmxSyncGroup::nowUs() < targetUs) return;
+            // 忙时 sendFrameAsync 返回 false: 不消费 m_gen, 下个节拍用同一帧重试,
+            // 避免静默丢帧 (见 sendFrameAsync 的“调用方保留数据下个节拍重试”约定)
+            if (sender->sendFrameAsync(frame)) {
+                seen = gen;
                 m_sent.fetch_add(1, std::memory_order_relaxed);
+            }
         });
         poll.start();
 
@@ -516,6 +577,12 @@ void DmxSyncGroup::commit(const QVector<QByteArray> &frames, quint64 targetUs) {
         if (w && w->opened())
             w->stage(frames.value(i), targetUs);
     }
+}
+
+void DmxSyncGroup::blackout() {
+    const QVector<QByteArray> frames(m_workers.size(),
+                                     QByteArray(ArtNet::DMX_CHANNEL_COUNT, '\0'));
+    commit(frames, nowUs() + 1500);
 }
 
 quint64 DmxSyncGroup::nowUs() {

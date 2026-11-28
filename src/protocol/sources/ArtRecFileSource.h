@@ -8,7 +8,7 @@
 //     (Storage 层适合转换/序列化, Source 层要的是"帧数据 + 时间戳 + universe 映射")
 //   - QTimer 按文件原始帧率 * playbackSpeed 定时 tick
 //   - 每个 tick 读一帧, 把该帧里所有 universe 数据分别 emit 一个 LightFrame
-//   - 支持 loopPlayback: 到末尾 seek(0) 重来
+//   - 支持 loopPlayback: 到末尾重新打开文件重来
 #ifndef ARTREC_FILE_SOURCE_H
 #define ARTREC_FILE_SOURCE_H
 

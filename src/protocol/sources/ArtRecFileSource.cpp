@@ -72,10 +72,12 @@ void ArtRecFileSource::onTick() {
     if (!m_reader.readNextFrame(frameIndex, timestampUs, universeData)) {
         // 文件到末尾
         if (m_params.loopPlayback) {
-            if (!m_reader.seekToFrame(0)) {
-                LOG_WARN("[ArtRecFileSource] seek(0) 失败, 停止重演");
+            // 重新打开文件实现回卷 (frameIndex 为绝对时码帧号, 不支持按序号定位)
+            m_reader.close();
+            if (!m_reader.open(m_params.filePath)) {
+                LOG_WARN("[ArtRecFileSource] loop 重新打开文件失败, 停止重演");
                 stop();
-                emit errorOccurred(tr("loop seek 失败"));
+                emit errorOccurred(tr("loop 重新打开文件失败"));
                 return;
             }
             // 重读一帧
@@ -83,7 +85,7 @@ void ArtRecFileSource::onTick() {
                 stop();
                 return;
             }
-            LOG_INFO("[ArtRecFileSource] loop: 回到帧 0");
+            LOG_INFO("[ArtRecFileSource] loop: 重新打开文件, 回到文件开头");
         } else {
             LOG_INFO("[ArtRecFileSource] 文件到末尾, 重演结束");
             stop();

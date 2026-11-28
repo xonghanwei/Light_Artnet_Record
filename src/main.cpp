@@ -4,6 +4,8 @@
 #include <QCommandLineOption>
 #include <QStringList>
 #include <QTimer>
+#include <QElapsedTimer>
+#include <QVector>
 
 #include "core/Common.h"
 #include "core/Logger.h"
@@ -14,7 +16,9 @@
 #include "output/Dmx512Sender.h"
 #include "protocol/ProtocolFactory.h"
 #include "protocol/ProtocolTypes.h"
+#include "protocol/IProtocolSource.h"
 #include "protocol/sinks/NpuSink.h"
+#include "protocol/sources/Dmx512Source.h"
 
 #include <csignal>
 #include <atomic>
@@ -82,7 +86,8 @@ int main(int argc, char *argv[]) {
         "输出录制文件路径 (.artrec)", "output_file");
     
     QCommandLineOption modeOption(QStringList() << "m" << "mode",
-        "运行模式: record (录制), verify (验证文件)", "mode", "record");
+        "运行模式: record (录制), play (重演到DMX串口), dmxrec (从DMX串口录制), verify (验证文件)",
+        "mode", "record");
     
     // 录制选项
     QCommandLineOption syncOption(QStringList() << "s" << "sync",
@@ -216,8 +221,148 @@ int main(int argc, char *argv[]) {
         return 0;
     }
     
+    // ==================== 重演模式: .artrec → DMX512 串口 ====================
+
+    if (mode == "play") {
+        QString inFile = parser.value(mediaOption);
+        if (inFile.isEmpty()) {
+            LOG_ERROR("重演模式需要指定 --media <file.artrec>");
+            return 1;
+        }
+        if (!parser.isSet(dmxPortOption)) {
+            LOG_ERROR("重演模式需要指定 --dmx-port <COMx>");
+            return 1;
+        }
+
+        ArtRecReader reader;
+        if (!reader.open(inFile)) {
+            return 1;
+        }
+        const int fps = qMax(1, int(reader.header().frameRate));
+
+        // 取槽位 0 (文件第一个 universe) 的通道数据
+        QVector<QByteArray> frames;
+        qint64 fi, ts;
+        QMap<int, QByteArray> data;
+        while (reader.readNextFrame(fi, ts, data)) {
+            frames.append(data.value(0));
+        }
+        reader.close();
+        if (frames.isEmpty()) {
+            LOG_ERROR("文件中没有可重演的帧数据");
+            return 1;
+        }
+
+        Dmx512Sender sender;
+        if (!sender.open(parser.value(dmxPortOption),
+                         parser.value(dmxBaudOption).toInt())) {
+            LOG_ERROR(QString("打开 DMX 串口失败: %1").arg(parser.value(dmxPortOption)));
+            return 1;
+        }
+
+        LOG_INFO(QString("▶ 重演: %1 (%2 帧 @ %3 fps) → %4")
+            .arg(inFile).arg(frames.size()).arg(fps).arg(sender.portName()));
+
+        QElapsedTimer clock;
+        clock.start();
+        const qint64 intervalUs = 1000000 / fps;
+        int idx = 0;
+        QTimer tick;
+        tick.setTimerType(Qt::PreciseTimer);
+        tick.setInterval(1);
+        QObject::connect(&tick, &QTimer::timeout, [&]() {
+            while (idx < frames.size()
+                   && clock.elapsed() * 1000 < qint64(idx + 1) * intervalUs) {
+                break;
+            }
+            if (idx < frames.size()) {
+                sender.sendFrameAsync(frames[idx]);
+                ++idx;
+            }
+            if (idx >= frames.size() && sender.totalSentFrames() > 0) {
+                LOG_INFO(QString("✅ 重演完成: 发送 %1 帧").arg(sender.totalSentFrames()));
+                QCoreApplication::quit();
+            }
+        });
+        tick.start();
+        return app.exec();
+    }
+
+    // ==================== DMX 串口录制模式 ====================
+
+    if (mode == "dmxrec") {
+        if (outputFile.isEmpty()) {
+            LOG_ERROR("dmxrec 模式需要指定 -o <output.artrec>");
+            return 1;
+        }
+        if (!parser.isSet(dmxPortOption)) {
+            LOG_ERROR("dmxrec 模式需要指定 --dmx-port <COMx>");
+            return 1;
+        }
+        QList<quint16> universes = parseUniverseList(parser.value(universeOption));
+        if (universes.isEmpty()) {
+            universes.append(0);
+        }
+        int fps = parseFrameRate(parser.value(fpsOption));
+        qint64 durationSec = parser.value(durationOption).toLongLong();
+
+        RecorderEngine::Config config;
+        config.outputFilePath = outputFile;
+        config.universes = universes;
+        config.frameRate = fps;
+        config.maxDurationUs = durationSec * 1000000;
+        config.useExternalInput = true;   // 不启动内置 ArtNet 接收器
+
+        RecorderEngine engine;
+        QObject::connect(&engine, &RecorderEngine::recordingFinished,
+            [](qint64 frames, qint64 durationUs) {
+                LOG_INFO(QString("✅ 录制完成: %1 帧, 时长 %2 ms")
+                    .arg(frames).arg(durationUs / 1000));
+            });
+        QObject::connect(&engine, &RecorderEngine::errorOccurred,
+            [](const QString &err) { LOG_ERROR(QString("❌ 错误: %1").arg(err)); });
+
+        if (!engine.start(config)) {
+            return 1;
+        }
+
+        Dmx512Source source;
+        ConnectionParams params;
+        params.protocol = ProtocolType::Dmx512;
+        params.serialPortName = parser.value(dmxPortOption);
+        params.serialBaudRate = parser.value(dmxBaudOption).toInt();
+        QObject::connect(&source, &IProtocolSource::frameReceived,
+            [&engine](const LightFrame &f) {
+                engine.injectExternalInputFrame(f.universe, f.dmxData);
+            });
+        if (!source.start(params)) {
+            LOG_ERROR(QString("打开 DMX 输入串口失败: %1").arg(params.serialPortName));
+            return 1;
+        }
+
+        LOG_INFO(QString("▶ DMX 录制: %1 → %2 (%3 fps, %4 秒)")
+            .arg(params.serialPortName).arg(outputFile).arg(fps)
+            .arg(durationSec ? QString::number(durationSec) : "∞"));
+
+        QTimer interruptTimer;
+        interruptTimer.setInterval(100);
+        QObject::connect(&interruptTimer, &QTimer::timeout, [&]() {
+            if (g_interrupted) {
+                LOG_INFO("收到中断信号, 正在停止录制...");
+                source.stop();
+                engine.stop();
+                QCoreApplication::quit();
+            }
+            if (engine.state() == RecordState::Stopped) {
+                QCoreApplication::quit();
+            }
+        });
+        interruptTimer.start();
+        return app.exec();
+    }
+
     // ==================== 录制模式 ====================
-    
+
     if (outputFile.isEmpty()) {
         LOG_ERROR("请指定输出文件: -o <output.artrec>");
         parser.showHelp(1);

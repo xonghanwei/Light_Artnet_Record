@@ -8,6 +8,8 @@
 #include <QSignalSpy>
 #include <QCoreApplication>
 #include <QTest>
+#include <QUdpSocket>
+#include <QHostAddress>
 
 #include "core/Common.h"
 #include "protocol/ProtocolFactory.h"
@@ -225,7 +227,12 @@ private slots:
         
         ConnectionParams params;
         params.protocol = ProtocolType::ArtNet;
-        params.localPort = 0;  // 随机端口, 避免冲突
+        // localPort=0 时 ArtNetSource 回退到默认 6454, 可能被本机其他 Art-Net 应用占用;
+        // 先探测一个空闲端口, 保证测试不受外部占用影响
+        QUdpSocket probe;
+        QVERIFY(probe.bind(QHostAddress(QHostAddress::Any), quint16(0)));
+        params.localPort = probe.localPort();
+        probe.close();
         
         // start → isRunning → stop → isRunning == false
         bool started = s->start(params);

@@ -56,9 +56,6 @@ public:
     /** 读取下一帧, 返回 false 表示文件结束或错误 */
     virtual bool readNextFrame(StorageFrame &frame) = 0;
 
-    /** 定位到指定帧 */
-    virtual bool seekToFrame(qint64 frameIndex) = 0;
-
     bool isReadable() const { return m_openedForRead; }
 
     // ============== 共同访问器 ==============

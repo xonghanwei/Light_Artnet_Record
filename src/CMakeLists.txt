@@ -62,10 +62,9 @@ file(GLOB MAIN_SOURCES
 )
 
 # ============================================================
-# 主可执行文件
+# 组件静态库 (主程序与 C++ 示例共用)
 # ============================================================
-add_executable(artnet_recorder
-    ${MAIN_SOURCES}
+add_library(artnet_component STATIC
     ${CORE_SOURCES}
     ${NETWORK_SOURCES}
     ${MEDIA_SOURCES}
@@ -77,7 +76,7 @@ add_executable(artnet_recorder
     ${SYNC_SOURCES}
 )
 
-target_include_directories(artnet_recorder PRIVATE
+target_include_directories(artnet_component PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/core
     ${CMAKE_CURRENT_SOURCE_DIR}/network
@@ -91,7 +90,7 @@ target_include_directories(artnet_recorder PRIVATE
     ${FFMPEG_INCLUDE_DIRS}
 )
 
-target_link_libraries(artnet_recorder PRIVATE
+target_link_libraries(artnet_component PUBLIC
     Qt5::Core
     Qt5::Network
     Qt5::SerialPort
@@ -104,9 +103,15 @@ target_link_libraries(artnet_recorder PRIVATE
 # ============================================================
 if(WIN32)
     # ws2_32: Winsock / winmm: MIDI 输入 (MidiMTCClock)
-    target_link_libraries(artnet_recorder PRIVATE ws2_32 winmm)
+    target_link_libraries(artnet_component PUBLIC ws2_32 winmm)
 elseif(APPLE)
     # macOS: 无需额外, Qt 已封装
 elseif(UNIX)
-    target_link_libraries(artnet_recorder PRIVATE Threads::Threads)
+    target_link_libraries(artnet_component PUBLIC Threads::Threads)
 endif()
+
+# ============================================================
+# 主可执行文件
+# ============================================================
+add_executable(artnet_recorder ${MAIN_SOURCES})
+target_link_libraries(artnet_recorder PRIVATE artnet_component)

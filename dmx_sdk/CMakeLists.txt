@@ -31,11 +31,14 @@ set_target_properties(dmx512_sdk PROPERTIES
 )
 
 # 第三方调用方式演示 + 自动化自检 (纯 Win32 动态加载, 不链接 SDK)
-add_executable(dmx512_sdk_test test/main.cpp)
-set_target_properties(dmx512_sdk_test PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
-)
-add_dependencies(dmx512_sdk_test dmx512_sdk)
+# 仅 Windows 构建: 源文件使用 LoadLibrary/windows.h
+if(WIN32)
+    add_executable(dmx512_sdk_test test/main.cpp)
+    set_target_properties(dmx512_sdk_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
+    )
+    add_dependencies(dmx512_sdk_test dmx512_sdk)
+endif()
 
 message(STATUS "  dmx512_sdk — DMX512 串口读写 C API DLL (dmx512_sdk.dll)")
 message(STATUS "  dmx512_sdk_test — 动态加载自检程序")

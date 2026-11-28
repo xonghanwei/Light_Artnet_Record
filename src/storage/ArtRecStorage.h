@@ -35,7 +35,6 @@ public:
     // ===== 读取 =====
     bool open(const QString &filePath) override;
     bool readNextFrame(StorageFrame &frame) override;
-    bool seekToFrame(qint64 frameIndex) override;
 
     // ===== 共同 =====
     bool isValid() const override;

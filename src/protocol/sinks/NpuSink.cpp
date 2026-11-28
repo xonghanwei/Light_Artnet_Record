@@ -33,6 +33,10 @@ bool NpuSink::start(const ConnectionParams &params) {
     
     m_running = true;
     m_sequence = 0;
+    m_knownUniverses.clear();
+    for (const quint16 universe : params.filterUniverses) {
+        if (universe <= 0xFF) m_knownUniverses.insert(quint8(universe));
+    }
     
     QString info = QString("[NpuSink] 已启动 (本地端口 %1, %2 个目标)")
         .arg(m_socket->localPort()).arg(m_targets.size());
@@ -53,6 +57,7 @@ void NpuSink::stop() {
     }
     
     m_targets.clear();
+    m_knownUniverses.clear();
     LOG_INFO("[NpuSink] 已停止");
     emit stopped();
 }
@@ -81,6 +86,7 @@ bool NpuSink::sendFrame(const LightFrame &frame) {
         // 如果 LightFrame 只有 ArtNet 编码值, 取低 4 bit
         universe = quint8(frame.universe & 0x0F);
     }
+    m_knownUniverses.insert(universe);
     
     QByteArray packet;
     packet.reserve(NpuProtocol::DMX_PACKET_SIZE);
@@ -110,4 +116,20 @@ bool NpuSink::sendFrame(const LightFrame &frame) {
         emit sendError("NpuSink 发送失败 (全部目标)");
     }
     return anySent;
+}
+
+void NpuSink::blackout() {
+    if (!m_running || !m_socket || m_targets.isEmpty()) return;
+
+    QSet<quint8> universes = m_knownUniverses;
+    if (universes.isEmpty()) universes.insert(0);
+
+    for (const quint8 universe : universes) {
+        LightFrame frame;
+        frame.sourceProtocol = ProtocolType::Npu;
+        frame.universe = universe;
+        frame.universeRaw = universe;
+        frame.dmxData = QByteArray(ArtNet::DMX_CHANNEL_COUNT, '\0');
+        sendFrame(frame);
+    }
 }

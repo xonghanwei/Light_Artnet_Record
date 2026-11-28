@@ -214,9 +214,3 @@ bool XmlStorage::readNextFrame(StorageFrame &frame) {
     ++m_readCursor;
     return true;
 }
-
-bool XmlStorage::seekToFrame(qint64 frameIndex) {
-    if(!m_openedForRead) return false;
-    m_readCursor = qBound(0, int(frameIndex), m_frameNodes.size());
-    return true;
-}

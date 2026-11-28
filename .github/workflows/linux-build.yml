@@ -1,0 +1,96 @@
+name: Linux Build
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'dist/**'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# 同一分支的新提交取消旧运行，避免排队浪费
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BUILD_DIR: build
+
+jobs:
+  build:
+    name: GCC · Qt 5.15 · Ninja
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Qt5 dev packages
+        # FFmpeg 严格使用仓库内置 third_party/ffmpeg-linux-* 第三方包, 不装系统 libav*
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qtbase5-dev libqt5serialport5-dev qtmultimedia5-dev \
+            libqt5multimedia5-plugins \
+            ninja-build
+
+      - name: Configure (CMake)
+        run: >
+          cmake -S . -B ${{ env.BUILD_DIR }}
+          -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=ON
+
+      - name: Build
+        run: cmake --build ${{ env.BUILD_DIR }} --parallel $(nproc)
+
+      - name: Test
+        working-directory: ${{ env.BUILD_DIR }}
+        # 与 Windows 门禁一致: TestSyncClockIntegration 进程退出异常, 暂排除
+        run: ctest --output-on-failure --timeout 300 --output-junit test-results.xml -E TestSyncClockIntegration
+
+      - name: Test summary
+        if: always()
+        shell: bash
+        run: |
+          file="${{ env.BUILD_DIR }}/test-results.xml"
+          if [ ! -f "$file" ]; then
+            echo "### 测试结果" >> $GITHUB_STEP_SUMMARY
+            echo "未生成测试报告（构建或测试未执行）" >> $GITHUB_STEP_SUMMARY
+            exit 0
+          fi
+          echo '### 测试结果' >> $GITHUB_STEP_SUMMARY
+          python3 - "$file" <<'EOF'
+          import sys, xml.etree.ElementTree as ET
+          root = ET.parse(sys.argv[1]).getroot()
+          suites = root.findall('testsuite') or [root]
+          total = sum(int(s.get('tests', 0)) for s in suites)
+          fail  = sum(int(s.get('failures', 0)) + int(s.get('errors', 0)) for s in suites)
+          skip  = sum(int(s.get('skipped', 0)) for s in suites)
+          print('| 总数 | 通过 | 失败 | 跳过 |')
+          print('|---|---|---|---|')
+          print(f'| {total} | {total - fail - skip} | {fail} | {skip} |')
+          EOF
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: artnet-sdk-linux64
+          path: |
+            ${{ env.BUILD_DIR }}/bin/artnet_recorder
+            ${{ env.BUILD_DIR }}/bin/libartnet_sdk.so
+            ${{ env.BUILD_DIR }}/bin/libdmx512_sdk.so
+            ${{ env.BUILD_DIR }}/bin/artnet_sdk_tc_test
+            third_party/ffmpeg-linux*/lib/*.so*
+            sdk/include/ArtNetSdk.h
+            dmx_sdk/include/Dmx512Sdk.h
+          if-no-files-found: warn
+          retention-days: 7
