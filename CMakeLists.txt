@@ -92,6 +92,20 @@ endif()
 # ============================================================
 set(FFMPEG_ROOT "")
 set(FFMPEG_LIBRARIES "")
+
+# Linux aarch64/arm64 (RK3576 等嵌入式板): 优先使用系统安装的 FFmpeg (pkg-config)
+if(PLATFORM_LINUX AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(FFMPEG_PC REQUIRED IMPORTED_TARGET
+        libavformat libavcodec libavutil libswresample libswscale)
+    set(FFMPEG_INCLUDE_DIRS ${FFMPEG_PC_INCLUDE_DIRS})
+    set(FFMPEG_LIBRARIES PkgConfig::FFMPEG_PC)
+    add_definitions(-DFFMPEG_AVCODEC_VERSION_CHECK)
+    add_definitions(-DARTNET_WITH_FFMPEG)
+    message(STATUS "FFmpeg: using system pkg-config (${CMAKE_SYSTEM_PROCESSOR})")
+endif()
+
+if(NOT FFMPEG_LIBRARIES)
 file(GLOB _FFMPEG_DIRS LIST_DIRECTORIES TRUE
     "${CMAKE_SOURCE_DIR}/third_party/ffmpeg"
     "${CMAKE_SOURCE_DIR}/third_party/ffmpeg-*")
@@ -145,6 +159,7 @@ else()
         "  参考: Windows 已内置 ffmpeg-9.0.2 (gyan); Linux 可用 BtbN FFmpeg-Builds "
         "shared 包; Android 可用含 lib/arm64-v8a/*.so + include/ 的预编译包。")
 endif()
+endif()
 
 # Linux: 让构建产物通过 RPATH 直接找到 third_party 内的共享库
 if(PLATFORM_LINUX AND FFMPEG_ROOT)
@@ -177,6 +192,14 @@ option(BUILD_SDK "Build third-party SDK DLL" ON)
 if(BUILD_SDK)
     add_subdirectory(sdk)
     add_subdirectory(dmx_sdk)
+endif()
+
+# ============================================================
+# 命令行工具 (Art-Net → COM/CDC 测试等)
+# ============================================================
+option(BUILD_TOOLS "Build command line tools" ON)
+if(BUILD_TOOLS AND NOT PLATFORM_ANDROID)
+    add_subdirectory(tools)
 endif()
 
 # Android 交叉编译无法本地运行 ctest, 默认不构建测试

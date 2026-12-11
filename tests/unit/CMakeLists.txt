@@ -331,6 +331,21 @@ function(add_sdk_test name)
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
+# ============ Phase 16: Art-Net → COM(CDC) 原始包转发 ============
+# 纯逻辑测试: ArtDmx 校验/Universe 解码 (V1.4 与 Art-Net3) + 非法包拒绝 +
+# 未指定串口时 start 失败. 不依赖真实串口/网络.
+add_unit_test(TestArtNetCdcBridge EXTRA_SOURCES
+    ${ARTNET_SRC_ROOT}/output/ArtNetCdcBridge.cpp
+    ${CORE_SOURCES}
+)
+
+# ============ Phase 17: ArtRec 逐包保存 (CDC 测试页) ============
+# 写读闭环: v2 容器头/协议/帧率、逐包帧数与内容、奇数 Length 拒绝、空路径失败.
+add_unit_test(TestArtRecPacketRecorder EXTRA_SOURCES
+    ${ARTNET_SRC_ROOT}/recorder/ArtRecPacketRecorder.cpp
+    ${FRAMEFILE_SOURCES}
+)
+
 if(BUILD_SDK)
     add_sdk_test(TestTransport)
     add_sdk_test(TestPlaybackUniverseFilter)

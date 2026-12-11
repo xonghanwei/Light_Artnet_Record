@@ -31,7 +31,7 @@ cmake --build build --target artnet_recorder_ui     # 构建
 ```
 
 - FFmpeg 运行库（`avcodec-63.dll` / `avformat-63.dll` / `avutil-61.dll` 等）在构建后自动复制到 `bin` 目录，音视频时间码可直接使用。
-- 指定启动页（调试用）：设置环境变量 `ARTNET_UI_START_ROW`，取值 0–15 对应左侧导航顺序。
+- 指定启动页（调试用）：设置环境变量 `ARTNET_UI_START_ROW`，取值 0–17 对应左侧导航顺序。
 - 界面设置自动保存在 `D:\TraeCode\Lighting\Light_Artnet_Record\build\bin\ui_config.json`（启动加载、退出保存，详见第 8 节）。
 
 自带测试素材：
@@ -45,7 +45,7 @@ cmake --build build --target artnet_recorder_ui     # 构建
 
 ## 2. 界面总览
 
-左侧为导航（17 页），右侧为页面内容，底部为「运行日志」：
+左侧为导航（18 页），右侧为页面内容，底部为「运行日志」：
 
 | 序号 | 页面 | 用途 |
 | --- | --- | --- |
@@ -60,12 +60,13 @@ cmake --build build --target artnet_recorder_ui     # 构建
 | 8 | RDM 测试 | ArtRDM 请求/应答测试：发现设备、GET DEVICE_INFO、应答监视（见附录 B.9） |
 | 9 | DMX512 测试 | 独立串口测试：发送、环回比对、时序测量、走灯，可同步到实时输入/输出页（见附录 B.10） |
 | 10 | Art-Net 转 DMX | 接收 ArtDMX 并按域过滤，转换为 DMX512 串口帧输出（见附录 B.11） |
-| 11 | DMX 转 Art-Net | 串口接收 DMX512 帧，转换为 ArtDMX 数据报发送（见附录 B.12） |
-| 12 | NPU 转 DMX | 接收 NPU 协议帧，转换为 DMX512 串口帧输出（与 Art-Net→DMX 同构） |
-| 13 | sACN 转 DMX | 接收 E1.31 sACN 组播/单播包，转换为 DMX512 串口帧输出（见附录 B.13） |
-| 14 | 转发输出 | 转发目标与发送控制 |
-| 15 | 文件管理 | 录制文件列表、帧数据预览 |
-| 16 | 系统状态 | 各模块健康状态 |
+| 11 | Art-Net 转 CDC | 接收 ArtDMX 原始包，原样写入 CDC 串口（8N1，9600–921600，不做 BREAK/编码），可接入实时输入/输出页，并可同时保存 ArtRec（帧率可选） |
+| 12 | DMX 转 Art-Net | 串口接收 DMX512 帧，转换为 ArtDMX 数据报发送（见附录 B.12） |
+| 13 | NPU 转 DMX | 接收 NPU 协议帧，转换为 DMX512 串口帧输出（与 Art-Net→DMX 同构） |
+| 14 | sACN 转 DMX | 接收 E1.31 sACN 组播/单播包，转换为 DMX512 串口帧输出（见附录 B.13） |
+| 15 | 转发输出 | 转发目标与发送控制 |
+| 16 | 文件管理 | 录制文件列表、帧数据预览 |
+| 17 | 系统状态 | 各模块健康状态 |
 
 通用交互：
 

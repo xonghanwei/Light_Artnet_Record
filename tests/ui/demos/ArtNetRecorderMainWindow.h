@@ -54,6 +54,8 @@ class MediaPlayerPanel;
 
 class QSerialPort;
 class QUdpSocket;
+class ArtNetCdcBridge;
+class ArtRecPacketRecorder;
 #include "output/Dmx512Sender.h"
 class NpuSource;
 
@@ -627,6 +629,36 @@ private:
     int        m_brRxLogThisSec = 0;        // 当前秒已打印行数
     int        m_brRxLogSuppressed = 0;     // 当前秒被限流抑制的行数
     QByteArray   m_brLastDmx;
+
+    // ===== 页面: Art-Net → COM(CDC) 原始包转发测试 =====
+    // 监听 ArtDmx, 把完整原始包 (19+N 字节) 写入 CDC 串口, 不做 BREAK/MAB 处理
+    QWidget *buildPageArtToCdc();
+    void refreshCdcPorts();
+    void startArtToCdc();
+    void stopArtToCdc();
+
+    QLineEdit   *m_cdcListenIp    = nullptr;
+    QSpinBox    *m_cdcListenPort  = nullptr;
+    QComboBox   *m_cdcPort        = nullptr;
+    QComboBox   *m_cdcBaud        = nullptr;
+    QComboBox   *m_cdcFps         = nullptr;   // ArtRec 录制帧率
+    QCheckBox   *m_cdcFeedIn      = nullptr;   // 接收数据 → 实时输入页
+    QCheckBox   *m_cdcFeedOut     = nullptr;   // 转发数据 → 实时输出页
+    QCheckBox   *m_cdcSaveFile    = nullptr;   // 同时保存 ArtRec 文件
+    QLineEdit   *m_cdcFilePath    = nullptr;   // ArtRec 保存路径
+    QLabel      *m_lblCdcSaved    = nullptr;   // 已保存 ArtRec 包数
+    ArtRecPacketRecorder *m_cdcRecorder = nullptr;
+    QPushButton *m_btnCdcToggle   = nullptr;
+    QLabel      *m_lblCdcState    = nullptr;
+    QLabel      *m_lblCdcRx       = nullptr;
+    QLabel      *m_lblCdcTx       = nullptr;
+    QLabel      *m_lblCdcDropped  = nullptr;
+    QLabel      *m_lblCdcBytes    = nullptr;
+    QLabel      *m_lblCdcLastUni  = nullptr;
+    ArtNetCdcBridge *m_cdcBridge  = nullptr;
+    quint16      m_cdcLastUni     = 0;
+    qint64       m_cdcDropLogMs   = 0;      // 丢弃日志限流窗口
+    QString      m_cdcDropReason;
 
     // ===== 页面: sACN (E1.31) → DMX512 转换测试 (最多 8 路串口输出) =====
     QWidget *buildPageSacnToDmx();

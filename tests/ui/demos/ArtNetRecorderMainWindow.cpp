@@ -15,11 +15,15 @@
 #include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QScrollArea>
+#include <QGuiApplication>
+#include <QScreen>
 #include <QStyle>
 #include <QSerialPort>
 #include <QSerialPortInfo>
 #include <QStandardItemModel>
 #include <QCompleter>
+#include <QIntValidator>
+#include <QStandardPaths>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -28,6 +32,8 @@
 #include <QDate>
 #include "output/ArtNetSender.h"
 #include "output/Dmx512Sender.h"
+#include "output/ArtNetCdcBridge.h"
+#include "recorder/ArtRecPacketRecorder.h"
 #include "core/Logger.h"
 #include "protocol/sources/NpuSource.h"
 #include "protocol/sources/MaNet2Source.h"
@@ -771,6 +777,8 @@ ArtNetRecorderMainWindow::ArtNetRecorderMainWindow(QWidget *parent)
 }
 
 ArtNetRecorderMainWindow::~ArtNetRecorderMainWindow() {
+    if (m_cdcRecorder) { m_cdcRecorder->stop(); }
+    if (m_cdcBridge) { m_cdcBridge->stop(); m_cdcBridge = nullptr; }
     if (m_clock)    { m_clock->stop();    delete m_clock;    m_clock = nullptr; }
     if (m_engine)   { m_engine->stop();   delete m_engine;   m_engine = nullptr; }
 }
@@ -821,7 +829,12 @@ void ArtNetRecorderMainWindow::setupContent() {
     navStackLayout->setSpacing(0);
 
     m_navList = new QListWidget(navStackRow);
-    m_navList->setFixedWidth(210);
+    // 小屏幕 (如 RK3576 1280x800) 收窄侧栏, 给三列内容留出空间
+    const int _availW = QGuiApplication::primaryScreen()
+                            ? QGuiApplication::primaryScreen()->availableGeometry().width()
+                            : 1920;
+    const bool _compact = (_availW < 1400);
+    m_navList->setFixedWidth(_compact ? 140 : 210);
     m_navList->setProperty("role", "sidebar");
     m_navList->setIconSize(QSize(18, 18));
 
@@ -854,6 +867,7 @@ void ArtNetRecorderMainWindow::setupContent() {
     m_stack->addWidget(wrapScroll(buildPageRdmTest()));                      // RDM 请求/应答测试
     m_stack->addWidget(wrapScroll(buildPageDmxTest()));     // DMX512 专项测试
     m_stack->addWidget(wrapScroll(buildPageArtToDmx()));    // Art-Net → DMX512 转换测试
+    m_stack->addWidget(wrapScroll(buildPageArtToCdc()));    // Art-Net → COM(CDC) 原始包转发测试
     m_stack->addWidget(wrapScroll(buildPageDmxToArt()));    // DMX512 → Art-Net 转换测试
     m_stack->addWidget(wrapScroll(buildPageNpuToDmx()));    // NPU → DMX512 转换测试
     m_stack->addWidget(wrapScroll(buildPageSacnToDmx()));   // sACN (E1.31) → DMX512 转换测试
@@ -874,12 +888,13 @@ void ArtNetRecorderMainWindow::setupContent() {
         {tr("🔵  RDM 测试"),    8},
         {tr("🔌  DMX512 测试"), 9},
         {tr("🔄  Art-Net 转 DMX"), 10},
-        {tr("🔄  DMX 转 Art-Net"), 11},
-        {tr("🔄  NPU 转 DMX"),  12},
-        {tr("🔄  sACN 转 DMX"), 13},
-        {tr("📡  转发输出"),    14},
-        {tr("💾  文件管理"),    15},
-        {tr("⚙   系统状态"),    16},
+        {tr("🔄  Art-Net 转 CDC"), 11},
+        {tr("🔄  DMX 转 Art-Net"), 12},
+        {tr("🔄  NPU 转 DMX"),  13},
+        {tr("🔄  sACN 转 DMX"), 14},
+        {tr("📡  转发输出"),    15},
+        {tr("💾  文件管理"),    16},
+        {tr("⚙   系统状态"),    17},
     };
     for (const auto &pair : navItems) {
         auto *item = new QListWidgetItem(pair.first);
@@ -1459,9 +1474,14 @@ void ArtNetRecorderMainWindow::stopStreamTask(int id) {
 QWidget *ArtNetRecorderMainWindow::buildPageDashboard() {
     auto *page = new QWidget();
     auto *root = new QGridLayout(page);
-    root->setContentsMargins(16, 16, 16, 16);
-    root->setHorizontalSpacing(14);
-    root->setVerticalSpacing(14);
+    // 小屏幕 (RK3576 1280x800): 收紧边距/间距, 让三列在屏幕内排下
+    const bool _compactPage = QGuiApplication::primaryScreen()
+            && QGuiApplication::primaryScreen()->availableGeometry().width() < 1400;
+    const int _gap = _compactPage ? 6 : 16;
+    const int _sp  = _compactPage ? 8 : 14;
+    root->setContentsMargins(_gap, _gap, _gap, _gap);
+    root->setHorizontalSpacing(_sp);
+    root->setVerticalSpacing(_sp);
 
     // === 卡片 A: 录制引擎状态 ===
     {
@@ -1942,6 +1962,14 @@ void ArtNetRecorderMainWindow::integrateClockCards(QGridLayout *root) {
         // (引擎/工厂侧仍支持这些类型)
         selForm->addRow(tr("时间码源 (单选):"), m_cmbClockType);
 
+        // 小屏幕 (如 RK3576 1280x800): 下拉框按最小内容长度收窄, 完整文本仍可在弹出列表中看到,
+        // 避免最长选项撑大整列最小宽度导致三列布局出现横向滚动
+        if (QGuiApplication::primaryScreen()
+                && QGuiApplication::primaryScreen()->availableGeometry().width() < 1400) {
+            m_cmbClockType->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+            m_cmbClockType->setMinimumContentsLength(9);
+        }
+
         auto *hint = new QLabel(tr("一次只能选择一个时间码源, 切换后仅显示该源需要的配置项"));
         hint->setStyleSheet("color: #4b6584; font-size: 11px;");
         hint->setWordWrap(true);
@@ -2135,7 +2163,9 @@ void ArtNetRecorderMainWindow::integrateClockCards(QGridLayout *root) {
     {
         m_mediaPlayer = new MediaPlayerPanel();
         m_mediaPlayer->setMinimumHeight(320);
-        m_mediaPlayer->setMinimumWidth(480);   // 播放器列保证 16:9 画面可用宽度
+        const bool _compactScreen = QGuiApplication::primaryScreen()
+                && QGuiApplication::primaryScreen()->availableGeometry().width() < 1400;
+        m_mediaPlayer->setMinimumWidth(_compactScreen ? 300 : 480);   // 播放器列保证 16:9 画面可用宽度
         m_grpMediaPlayer = createCard(tr("媒体播放器 — 视频画面"), m_mediaPlayer);
 
         // 播放器 ▶ = 启动录制 (仅音视频源; 已在录制中则表现为暂停/恢复预览, 不重复启动)。
@@ -5129,6 +5159,315 @@ QWidget *ArtNetRecorderMainWindow::buildPageArtToDmx() {
         QTimer::singleShot(700, this, [this]{ startArtToDmx(); });
 
     return page;
+}
+
+// ============================================================
+// 页面: Art-Net → COM(CDC) 原始包转发测试
+//   监听 ArtDmx 数据报, 把完整原始包 (19+N 字节) 直接写入 CDC 串口 (8N1),
+//   不生成 BREAK/MAB, 由 CDC 接收端自行解析 ArtDmx.
+//   与 Art-Net→DMX512 桥接页相互独立, 可同时运行但需占用不同串口.
+// ============================================================
+QWidget *ArtNetRecorderMainWindow::buildPageArtToCdc() {
+    auto *page = new QWidget();
+    auto *root = new QVBoxLayout(page);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(10);
+
+    auto *hint = new QLabel(tr("Art-Net → COM(CDC) 原始包转发测试 — 监听 ArtDmx 数据报, "
+                               "把收到的完整原始包 (Art-Net 头 + Length + 起始码 + 通道数据, 共 19+N 字节) "
+                               "原样写入所选 CDC 串口. 串口固定 8N1 (8 数据位 / 1 停止位 / 无校验 / 无流控), "
+                               "波特率 9600–921600, 不生成 DMX512 BREAK/MAB; 接收端可自行按 ArtDmx 解析. "
+                               "勾选下方选项可把收到的数据接入「实时输入」页、把写出的数据接入「实时输出」页; "
+                               "勾选「同时保存 ArtRec 文件」会把收到的原始包逐包写入 .artrec (帧率可选)."));
+    hint->setWordWrap(true);
+    hint->setStyleSheet("color:#8fb3d9; font-size:12px;");
+    root->addWidget(hint);
+
+    auto *cfgBody = new QWidget;
+    auto *cfg = new QGridLayout(cfgBody);
+    cfg->setContentsMargins(0, 0, 0, 0);
+    cfg->setHorizontalSpacing(10);
+    cfg->setVerticalSpacing(8);
+
+    m_cdcListenIp = new QLineEdit; m_cdcListenIp->setText("0.0.0.0");
+    m_cdcListenIp->setPlaceholderText(tr("0.0.0.0 / 本机 IP / 组播组 239.255.0.0"));
+    m_cdcListenIp->setFixedWidth(130);
+    m_cdcListenPort = new QSpinBox;
+    m_cdcListenPort->setRange(1, 65535);
+    m_cdcListenPort->setValue(ArtNet::DEFAULT_PORT);
+
+    m_cdcPort = new QComboBox; m_cdcPort->setMinimumWidth(210);
+    m_cdcBaud = new QComboBox;
+    for (int b : {9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600})
+        m_cdcBaud->addItem(QString::number(b), b);
+    m_cdcBaud->setEditable(true);   // 允许直接输入 9600–921600 内的任意波特率
+    m_cdcBaud->setValidator(new QIntValidator(9600, 921600, m_cdcBaud));
+    m_cdcBaud->setCurrentIndex(m_cdcBaud->findData(115200));   // CDC 常用默认
+    m_cdcBaud->setMinimumWidth(110);
+
+    auto *fmtHint = new QLabel(tr("8 数据位 / 1 停止位 / 无校验 / 无流控"));
+    fmtHint->setStyleSheet("color:#8fb3d9; font-size:12px;");
+
+    auto *btnRefresh = new QPushButton(tr("刷新串口"));
+    btnRefresh->setProperty("action", "tool");
+
+    m_btnCdcToggle = new QPushButton(tr("▶ 开始转发"));
+    m_btnCdcToggle->setProperty("action", "start");
+    m_lblCdcState = new QLabel(tr("<span style='color:#8fb3d9'>未启动</span>"));
+
+    m_cdcFeedIn = new QCheckBox(tr("接收数据 → 实时输入页"));
+    m_cdcFeedIn->setChecked(true);
+    m_cdcFeedOut = new QCheckBox(tr("转发数据 → 实时输出页"));
+    m_cdcFeedOut->setChecked(true);
+
+    // ---- 可选: 同时保存 ArtRec (逐包) ----
+    m_cdcSaveFile = new QCheckBox(tr("同时保存 ArtRec 文件"));
+    const QString defaultPath =
+        QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation)
+        + QStringLiteral("/ArtNetCDC_")
+        + QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss") + QStringLiteral(".artrec");
+    m_cdcFilePath = new QLineEdit(defaultPath);
+    m_cdcFilePath->setPlaceholderText(tr("选择 .artrec 保存路径"));
+    m_cdcFilePath->setMinimumWidth(320);
+
+    m_cdcFps = new QComboBox;
+    for (int fps : {24, 25, 30, 40, 50, 60})
+        m_cdcFps->addItem(tr("%1 fps").arg(fps), fps);
+    m_cdcFps->setCurrentIndex(m_cdcFps->findData(30));   // 与常规录制默认一致
+
+    auto *btnBrowse = new QPushButton(tr("浏览..."));
+    btnBrowse->setProperty("action", "tool");
+    connect(btnBrowse, &QPushButton::clicked, this, [this]{
+        const QString file = QFileDialog::getSaveFileName(
+            this, tr("保存 ArtRec 文件"),
+            m_cdcFilePath ? m_cdcFilePath->text() : QString(),
+            tr("ArtRec 文件 (*.artrec)"));
+        if (!file.isEmpty() && m_cdcFilePath) m_cdcFilePath->setText(file);
+    });
+
+    cfg->addWidget(new QLabel(tr("监听 IP:")), 0, 0);
+    cfg->addWidget(m_cdcListenIp, 0, 1);
+    cfg->addWidget(new QLabel(tr("监听 UDP 端口:")), 0, 2);
+    cfg->addWidget(m_cdcListenPort, 0, 3);
+    cfg->addWidget(new QLabel(tr("目标 CDC 串口:")), 1, 0);
+    cfg->addWidget(m_cdcPort, 1, 1);
+    cfg->addWidget(new QLabel(tr("波特率:")), 1, 2);
+    cfg->addWidget(m_cdcBaud, 1, 3);
+    cfg->addWidget(fmtHint, 1, 4);
+
+    auto *saveRow = new QHBoxLayout;
+    saveRow->setContentsMargins(0, 0, 0, 0);
+    saveRow->addWidget(m_cdcSaveFile);
+    saveRow->addWidget(m_cdcFilePath, 1);
+    saveRow->addWidget(new QLabel(tr("帧率:")));
+    saveRow->addWidget(m_cdcFps);
+    saveRow->addWidget(btnBrowse);
+    cfg->addLayout(saveRow, 3, 0, 1, 5);
+
+    auto *rowBtn = new QHBoxLayout;
+    rowBtn->setContentsMargins(0, 0, 0, 0);
+    rowBtn->addWidget(m_btnCdcToggle);
+    rowBtn->addSpacing(12);
+    rowBtn->addWidget(m_lblCdcState);
+    rowBtn->addStretch();
+    rowBtn->addWidget(m_cdcFeedIn);
+    rowBtn->addSpacing(10);
+    rowBtn->addWidget(m_cdcFeedOut);
+    rowBtn->addSpacing(10);
+    rowBtn->addWidget(btnRefresh);
+    cfg->addLayout(rowBtn, 2, 0, 1, 5);
+    cfg->setColumnStretch(4, 1);
+
+    root->addWidget(createCard(tr("转发参数"), cfgBody), 0);
+
+    // ---- 转发结果 ----
+    auto *statBody = new QWidget;
+    auto *st = new QGridLayout(statBody);
+    st->setContentsMargins(0, 0, 0, 0);
+    st->setHorizontalSpacing(18);
+    st->setVerticalSpacing(10);
+
+    auto makeStat = [](const QString &title, QLabel **out, QGridLayout *lay, int row, int col) {
+        auto *cap = new QLabel(title);
+        cap->setStyleSheet("color:#8fb3d9; font-size:12px;");
+        auto *val = new QLabel("--");
+        val->setStyleSheet("color:#00d4ff; font-size:18px; font-weight:bold; font-family:Consolas;");
+        auto *box = new QVBoxLayout;
+        box->setContentsMargins(0, 0, 0, 0);
+        box->setSpacing(2);
+        box->addWidget(cap);
+        box->addWidget(val);
+        lay->addLayout(box, row, col);
+        *out = val;
+    };
+
+    makeStat(tr("接收 ArtDmx 包"), &m_lblCdcRx,      st, 0, 0);
+    makeStat(tr("写入串口包"),     &m_lblCdcTx,      st, 0, 1);
+    makeStat(tr("丢弃包"),         &m_lblCdcDropped, st, 0, 2);
+    makeStat(tr("写入字节"),       &m_lblCdcBytes,   st, 1, 0);
+    makeStat(tr("最近 Universe"),  &m_lblCdcLastUni, st, 1, 1);
+    makeStat(tr("已存 ArtRec 包"), &m_lblCdcSaved,   st, 1, 2);
+
+    root->addWidget(createCard(tr("转发结果"), statBody), 0);
+    root->addStretch();
+
+    // ---- 共享转发器: UDP ArtDmx → 原始包写 CDC ----
+    m_cdcBridge = new ArtNetCdcBridge(this);
+    m_cdcRecorder = new ArtRecPacketRecorder(this);
+    connect(m_cdcRecorder, &ArtRecPacketRecorder::errorOccurred, this,
+            [this](const QString &message) {
+        appendLog(tr("Art-Net→CDC: %1").arg(message), "error");
+    });
+    connect(m_cdcBridge, &ArtNetCdcBridge::packetReceived, this,
+            [this](quint16 uni, int len, const QByteArray &dmx, const QByteArray &rawPacket) {
+        Q_UNUSED(len);
+        // 先落盘 (勾选保存时), 与实时输入/输出开关无关
+        if (m_cdcRecorder && m_cdcRecorder->isRecording())
+            m_cdcRecorder->recordPacket(rawPacket, QDateTime::currentMSecsSinceEpoch() * 1000);
+        if (!(m_cdcFeedIn && m_cdcFeedIn->isChecked())) return;
+        QByteArray channels = dmx;   // 实时输入: 收到的通道数据, 不足 512 补 0
+        if (channels.size() < ArtNet::DMX_CHANNEL_COUNT)
+            channels.append(ArtNet::DMX_CHANNEL_COUNT - channels.size(), 0);
+        feedLiveUniverse(true, uni, channels, QDateTime::currentMSecsSinceEpoch() * 1000);
+    });
+    connect(m_cdcBridge, &ArtNetCdcBridge::packetForwarded, this,
+            [this](quint16 uni, int len, const QByteArray &dmx) {
+        m_cdcLastUni = uni;
+        if (m_lblCdcLastUni)
+            m_lblCdcLastUni->setText(QString("u%1 / %2B").arg(uni).arg(len));
+        if (!(m_cdcFeedOut && m_cdcFeedOut->isChecked())) return;
+        QByteArray channels = dmx;   // 实时输出: 实际写入串口的通道数据
+        if (channels.size() < ArtNet::DMX_CHANNEL_COUNT)
+            channels.append(ArtNet::DMX_CHANNEL_COUNT - channels.size(), 0);
+        feedLiveUniverse(false, uni, channels, QDateTime::currentMSecsSinceEpoch() * 1000);
+    });
+    connect(m_cdcBridge, &ArtNetCdcBridge::packetDropped, this, [this](const QString &reason) {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (reason == m_cdcDropReason && now - m_cdcDropLogMs < 1000) return;   // 同类限流 1 行/秒
+        m_cdcDropLogMs = now;
+        m_cdcDropReason = reason;
+        appendLog(tr("Art-Net→CDC: 丢弃 %1").arg(reason), "warn");
+    });
+    connect(m_cdcBridge, &ArtNetCdcBridge::errorOccurred, this, [this](const QString &message) {
+        appendLog(tr("Art-Net→CDC: %1").arg(message), "error");
+    });
+    connect(m_cdcBridge, &ArtNetCdcBridge::statusChanged, this, [this](const QString &status) {
+        if (m_lblCdcState)
+            m_lblCdcState->setText(QString("<span style='color:#00d4ff'>%1</span>")
+                                       .arg(status.toHtmlEscaped()));
+        appendLog(tr("Art-Net→CDC: %1").arg(status), "info");
+    });
+
+    // 每 300ms 刷新计数 (与其它测试页统计任务同一机制, 与当前页是否可见无关)
+    addStatTask(page, [this]{
+        if (!m_cdcBridge) return;
+        if (m_lblCdcRx)      m_lblCdcRx->setText(QString::number(m_cdcBridge->packetsReceived()));
+        if (m_lblCdcTx)      m_lblCdcTx->setText(QString::number(m_cdcBridge->packetsForwarded()));
+        if (m_lblCdcDropped) m_lblCdcDropped->setText(QString::number(m_cdcBridge->packetsDropped()));
+        if (m_lblCdcBytes)   m_lblCdcBytes->setText(QString::number(m_cdcBridge->bytesForwarded()));
+        if (m_lblCdcSaved)
+            m_lblCdcSaved->setText(QString::number(m_cdcRecorder ? m_cdcRecorder->packetsWritten() : 0));
+    });
+
+    connect(btnRefresh, &QPushButton::clicked, this, [this]{ refreshCdcPorts(); });
+    connect(m_btnCdcToggle, &QPushButton::clicked, this, [this]{
+        if (m_cdcBridge && m_cdcBridge->isRunning()) stopArtToCdc();
+        else startArtToCdc();
+    });
+
+    refreshCdcPorts();
+    return page;
+}
+
+void ArtNetRecorderMainWindow::refreshCdcPorts() {
+    if (!m_cdcPort) return;
+    const QString keep = m_cdcPort->currentData().toString();
+    m_cdcPort->clear();
+    for (const QSerialPortInfo &pi : QSerialPortInfo::availablePorts()) {
+        m_cdcPort->addItem(pi.portName() + (pi.description().isEmpty()
+                                                ? QString()
+                                                : "  (" + pi.description() + ")"),
+                           pi.portName());
+    }
+    if (m_cdcPort->count() == 0)
+        m_cdcPort->addItem(tr("(无可用串口)"), QString());
+    const int idx = m_cdcPort->findData(keep);
+    if (idx >= 0) m_cdcPort->setCurrentIndex(idx);
+}
+
+void ArtNetRecorderMainWindow::startArtToCdc() {
+    stopArtToCdc();
+    if (!m_cdcBridge) return;
+
+    const QString portName = m_cdcPort ? m_cdcPort->currentData().toString() : QString();
+    if (portName.isEmpty()) {
+        appendLog(tr("Art-Net→CDC: 请先选择目标 CDC 串口 (无可用串口时点「刷新串口」)"), "warn");
+        return;
+    }
+
+    ArtNetCdcBridge::Config cfg;
+    cfg.comPort = portName;
+
+    bool baudOk = false;
+    const int baud = m_cdcBaud ? m_cdcBaud->currentText().trimmed().toInt(&baudOk) : 0;
+    if (!baudOk || baud < 9600 || baud > 921600) {
+        appendLog(tr("Art-Net→CDC: 波特率需在 9600–921600 之间"), "warn");
+        return;
+    }
+    cfg.baudRate = baud;
+
+    cfg.listenPort = quint16(m_cdcListenPort ? m_cdcListenPort->value() : ArtNet::DEFAULT_PORT);
+    cfg.listenAddress = m_cdcListenIp ? m_cdcListenIp->text().trimmed() : QStringLiteral("0.0.0.0");
+
+    m_cdcLastUni = 0;
+    m_cdcDropReason.clear();
+    if (m_lblCdcLastUni) m_lblCdcLastUni->setText("--");
+    if (!m_cdcBridge->start(cfg)) return;   // 失败原因经 errorOccurred/statusChanged 记录
+
+    // 可选: 同时把收到的原始 ArtDmx 包逐包保存为 ArtRec
+    if (m_cdcSaveFile && m_cdcSaveFile->isChecked()) {
+        const QString filePath = m_cdcFilePath ? m_cdcFilePath->text().trimmed() : QString();
+        const int fps = m_cdcFps ? m_cdcFps->currentData().toInt() : 30;
+        if (filePath.isEmpty()) {
+            appendLog(tr("Art-Net→CDC: 已勾选保存 ArtRec, 但未指定文件路径"), "warn");
+            m_cdcBridge->stop();
+            return;
+        }
+        if (!m_cdcRecorder || !m_cdcRecorder->start(filePath, fps)) {
+            appendLog(tr("Art-Net→CDC: 保存 ArtRec 启动失败, 已停止转发"), "error");
+            m_cdcBridge->stop();
+            return;
+        }
+        appendLog(tr("Art-Net→CDC: 开始保存 ArtRec (%1 fps) → %2")
+                      .arg(fps).arg(QDir::toNativeSeparators(filePath)), "info");
+    }
+
+    if (m_btnCdcToggle) {
+        m_btnCdcToggle->setText(tr("■ 停止转发"));
+        m_btnCdcToggle->setProperty("action", "stop");
+        m_btnCdcToggle->style()->unpolish(m_btnCdcToggle);
+        m_btnCdcToggle->style()->polish(m_btnCdcToggle);
+    }
+}
+
+void ArtNetRecorderMainWindow::stopArtToCdc() {
+    if (m_cdcBridge) m_cdcBridge->stop();
+    if (m_cdcRecorder && m_cdcRecorder->isRecording()) {
+        const qint64 saved = m_cdcRecorder->packetsWritten();
+        const qint64 skipped = m_cdcRecorder->packetsSkipped();
+        const QString path = m_cdcRecorder->filePath();
+        m_cdcRecorder->stop();
+        appendLog(tr("Art-Net→CDC: ArtRec 已保存 %1 包, 跳过 %2 包 → %3")
+                      .arg(saved).arg(skipped).arg(QDir::toNativeSeparators(path)), "info");
+    }
+    if (m_btnCdcToggle) {
+        m_btnCdcToggle->setText(tr("▶ 开始转发"));
+        m_btnCdcToggle->setProperty("action", "start");
+        m_btnCdcToggle->style()->unpolish(m_btnCdcToggle);
+        m_btnCdcToggle->style()->polish(m_btnCdcToggle);
+    }
+    if (m_lblCdcState)
+        m_lblCdcState->setText(tr("<span style='color:#8fb3d9'>未启动</span>"));
 }
 
 // ============================================================
