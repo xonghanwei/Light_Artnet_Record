@@ -6,6 +6,8 @@
 #include <QTextStream>
 #include <QMessageBox>
 #include <QScrollArea>
+#include <QGuiApplication>
+#include <QScreen>
 #include <QStyle>
 #include <QGroupBox>
 #include <QTimer>
@@ -51,7 +53,17 @@ void TestWindowBase::loadSkin() {
         if (QFile::exists(path)) {
             QFile f(path);
             f.open(QIODevice::ReadOnly | QIODevice::Text);
-            qApp->setStyleSheet(f.readAll());
+            QString qss = QString::fromUtf8(f.readAll());
+            // 小屏幕 (如 RK3576 DSI 1280x800): 全局字号与按钮内边距略收紧,
+            // 否则仪表盘三列的最小宽度会超过屏幕宽度, 出现横向滚动/右侧裁切
+            const auto *scr = QGuiApplication::primaryScreen();
+            if (scr && scr->availableGeometry().width() < 1400) {
+                qss += QStringLiteral(
+                    "\nQWidget { font-size: 12px; }\n"
+                    "QPushButton { font-size: 11px; padding: 3px 8px; }\n"
+                    "QComboBox { padding: 2px 6px; }\n");
+            }
+            qApp->setStyleSheet(qss);
             f.close();
             return;
         }
