@@ -38,13 +38,8 @@ ArtNetCdcBridge::~ArtNetCdcBridge() {
 bool ArtNetCdcBridge::start(const Config &cfg) {
     stop();
 
+    // 串口可选: 留空 = 不写串口 (仅 UDP 转发 / 实时监视 / ArtRec 落盘模式)
     const QString port = cfg.comPort.trimmed();
-    if (port.isEmpty()) {
-        const QString err = tr("未指定目标 CDC 串口");
-        emit errorOccurred(err);
-        emit statusChanged(err);
-        return false;
-    }
 
     // ---- 可选 UDP 转发目标: 校验地址/端口 ----
     m_forwardEnabled = false;
@@ -63,22 +58,25 @@ bool ArtNetCdcBridge::start(const Config &cfg) {
         m_forwardEnabled = true;
     }
 
-    // ---- 打开 CDC 串口 (普通字节流 8N1, 无 BREAK 处理) ----
-    auto *serial = new QSerialPort(this);
-    serial->setPortName(port);
-    serial->setBaudRate(cfg.baudRate);
-    serial->setDataBits(QSerialPort::Data8);
-    serial->setParity(QSerialPort::NoParity);
-    serial->setStopBits(QSerialPort::OneStop);
-    serial->setFlowControl(QSerialPort::NoFlowControl);
-    if (!serial->open(QIODevice::WriteOnly)) {
-        const QString err = tr("打开串口 %1 失败: %2").arg(port, serial->errorString());
-        delete serial;
-        emit errorOccurred(err);
-        emit statusChanged(err);
-        return false;
+    // ---- 打开 CDC 串口 (普通字节流 8N1, 无 BREAK 处理); 未指定则跳过 ----
+    if (!port.isEmpty()) {
+        auto *serial = new QSerialPort(this);
+        serial->setPortName(port);
+        serial->setBaudRate(cfg.baudRate);
+        serial->setDataBits(QSerialPort::Data8);
+        serial->setParity(QSerialPort::NoParity);
+        serial->setStopBits(QSerialPort::OneStop);
+        serial->setFlowControl(QSerialPort::NoFlowControl);
+        if (!serial->open(QIODevice::WriteOnly)) {
+            const QString err = tr("打开串口 %1 失败: %2").arg(port, serial->errorString());
+            delete serial;
+            release();
+            emit errorOccurred(err);
+            emit statusChanged(err);
+            return false;
+        }
+        m_serial = serial;
     }
-    m_serial = serial;
 
     // ---- UDP 监听 (与 Art-Net→DMX 桥接页一致的绑定/组播策略) ----
     QHostAddress bindAddr = QHostAddress::AnyIPv4;
@@ -138,14 +136,36 @@ bool ArtNetCdcBridge::start(const Config &cfg) {
     m_cfg = cfg;
     m_cfg.comPort = port;
     m_rx = m_tx = m_drop = m_udpTx = m_bytes = 0;
+    m_pollTx = 0;
     m_udpFwdErrMs = 0;
-    QString statusMsg = tr("已监听 UDP %1:%2 → %3 @ %4 8N1 (%5)")
-                            .arg(bindAddr.toString())
-                            .arg(cfg.listenPort)
-                            .arg(port)
-                            .arg(cfg.baudRate)
-                            .arg(joined ? tr("组播组 %1").arg(group.toString())
-                                        : tr("组播组 %1 加入失败, 仅收单播/广播").arg(group.toString()));
+    m_pollErrMs = 0;
+
+    // ArtPollReply 携带的本机 IP: 监听地址非 Any 时直接用, 否则取首个非环回 IPv4
+    m_localIp = QHostAddress(m_cfg.listenAddress);
+    if (m_localIp == QHostAddress::AnyIPv4) {
+        for (const QHostAddress &a : QNetworkInterface::allAddresses()) {
+            if (a.protocol() == QAbstractSocket::IPv4Protocol && !a.isLoopback()) {
+                m_localIp = a;
+                break;
+            }
+        }
+    }
+    QString statusMsg;
+    if (m_serial) {
+        statusMsg = tr("已监听 UDP %1:%2 → %3 @ %4 8N1 (%5)")
+                        .arg(bindAddr.toString())
+                        .arg(cfg.listenPort)
+                        .arg(port)
+                        .arg(cfg.baudRate)
+                        .arg(joined ? tr("组播组 %1").arg(group.toString())
+                                    : tr("组播组 %1 加入失败, 仅收单播/广播").arg(group.toString()));
+    } else {
+        statusMsg = tr("已监听 UDP %1:%2 → 未启用串口 (仅监视/转发/保存) (%3)")
+                        .arg(bindAddr.toString())
+                        .arg(cfg.listenPort)
+                        .arg(joined ? tr("组播组 %1").arg(group.toString())
+                                    : tr("组播组 %1 加入失败, 仅收单播/广播").arg(group.toString()));
+    }
     if (m_forwardEnabled)
         statusMsg += tr("; UDP 转发 → %1:%2")
                          .arg(m_fwdAddr.toString()).arg(cfg.udpForwardPort);
@@ -161,7 +181,7 @@ void ArtNetCdcBridge::stop() {
 }
 
 bool ArtNetCdcBridge::isRunning() const {
-    return m_socket && m_serial && m_serial->isOpen();
+    return m_socket != nullptr;   // 串口可选, 以 UDP 监听为准
 }
 
 void ArtNetCdcBridge::release() {
@@ -239,12 +259,92 @@ QString ArtNetCdcBridge::diagnosePacket(const QByteArray &packet) {
     return tr("解析失败 (未识别原因)");   // 理论不可达
 }
 
+QByteArray ArtNetCdcBridge::buildArtPollReply(const QHostAddress &localIp, quint16 boundPort) {
+    // 布局依据 Art-Net 4 规范 / OLA 实现 (artnet_reply_s, 从包头 10 字节头之后起):
+    //   IP(4)@10 Port(2)@14 Vers(2)@16 Net(1)@18 Sub(1)@19 Oem(2)@20 UBEA(1)@22
+    //   Status1(1)@23 EstaMan(2)@24 ShortName(18)@26 LongName(64)@44
+    //   NodeReport(64)@108 NumPorts(2)@172 PortTypes(4)@174 GoodInput(4)@178
+    //   GoodOutput(4)@182 SwIn(4)@186 SwOut(4)@190 SwVideo/Macro/Remote/Spare(4)@194
+    //   Style(1)@200 MAC(6)@201 BindIP(4)@207 BindIndex(1)@211 Status2(1)@212
+    //   filler(26)@213 → 总长 239 字节
+    QByteArray r(239, '\0');
+    auto *d = reinterpret_cast<quint8 *>(r.data());
+    std::memcpy(d, ArtNet::ID_STRING, 8);
+    d[8]  = 0x00; d[9] = 0x21;                        // OpCode 0x2100 (小端)
+    const quint32 ip = localIp.protocol() == QAbstractSocket::IPv4Protocol
+        ? localIp.toIPv4Address() : 0u;
+    d[10] = quint8(ip >> 24); d[11] = quint8(ip >> 16);
+    d[12] = quint8(ip >> 8);  d[13] = quint8(ip);
+    d[14] = quint8(boundPort & 0xFF);                 // Port 小端 (6454 = 0x1936)
+    d[15] = quint8(boundPort >> 8);
+    d[16] = 0x01; d[17] = 0x00;                       // VersInfo 1.0
+    d[18] = 0x7F;                                     // NetSwitch: 未绑定 (default)
+    d[19] = 0x7F;                                     // SubSwitch: 未绑定 (default)
+    d[20] = 0x00; d[21] = 0x00;                       // Oem 占位
+    d[22] = 0x00;                                     // UBEA
+    d[23] = 0x00;                                     // Status1
+    d[24] = 0x41; d[25] = 0x4E;                       // EstaMan 'AN' 占位
+    const QByteArray shortName = "LightRec-CDC";      // ≤18 字节
+    std::memcpy(d + 26, shortName.constData(), qMin(shortName.size(), 17));
+    const QByteArray longName = "LightRecorder Art-Net to CDC Bridge";   // ≤64 字节
+    std::memcpy(d + 44, longName.constData(), qMin(longName.size(), 63));
+    const QByteArray report = "#0001 [0000] LightRec CDC running";
+    std::memcpy(d + 108, report.constData(), qMin(report.size(), 63));
+    d[172] = 0x00; d[173] = 0x01;                     // NumPorts: hi, lo = 1
+    d[174] = 0x40;                                    // Port1: output (bit6), DMX512
+    // 178-181 GoodInput = 0 (无输入端口)
+    d[182] = 0x80;                                    // Port1: 正在接收数据 (bit7)
+    // 186-193 SwIn/SwOut = 0
+    d[200] = 0x00;                                    // Style: StNode
+    // 201-206 MAC 占位 0
+    d[207] = d[10]; d[208] = d[11]; d[209] = d[12]; d[210] = d[13];   // BindIP
+    d[211] = 0x01;                                    // BindIndex
+    d[212] = 0x00;                                    // Status2
+    return r;
+}
+
+void ArtNetCdcBridge::sendPollReply(const QHostAddress &senderAddr) {
+    if (!m_socket) return;
+    const QByteArray reply = buildArtPollReply(m_localIp, quint16(m_socket->localPort()));
+    // 标准要求广播到 255.255.255.255:6454; 同时向查询者单播一份 (跨网段/广播被滤时可达)
+    bool ok = false;
+    if (m_socket->writeDatagram(reply, QHostAddress::Broadcast,
+                                quint16(ArtNet::DEFAULT_PORT)) == reply.size())
+        ok = true;
+    if (!senderAddr.isNull()
+        && m_socket->writeDatagram(reply, senderAddr,
+                                   quint16(ArtNet::DEFAULT_PORT)) == reply.size())
+        ok = true;
+    if (ok) {
+        ++m_pollTx;
+        return;
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (now - m_pollErrMs >= 1000) {
+        m_pollErrMs = now;
+        emit errorOccurred(tr("发送 ArtPollReply 失败: %1").arg(m_socket->errorString()));
+    }
+}
+
 void ArtNetCdcBridge::onReadyRead() {
     if (!m_socket) return;
 
     while (m_socket->hasPendingDatagrams()) {
         const QNetworkDatagram datagram = m_socket->receiveDatagram();
         const QByteArray data = datagram.data();
+
+        // ArtPoll 查询: 按标准回复 ArtPollReply, 不进入 ArtDmx 通道 (不计收包/丢弃)
+        if (data.size() >= 10 && std::memcmp(data.constData(), ArtNet::ID_STRING, 8) == 0
+            && quint16(quint8(data[8]) | (quint8(data[9]) << 8)) == ArtNet::OP_POLL) {
+            if (m_cfg.replyPoll)
+                sendPollReply(datagram.senderAddress());
+            else {
+                ++m_drop;
+                emit packetDropped(tr("ArtPoll (应答未启用): %1").arg(diagnosePacket(data)));
+            }
+            continue;
+        }
+
         ++m_rx;
 
         quint16 uni = 0;
@@ -286,6 +386,10 @@ void ArtNetCdcBridge::onReadyRead() {
                 }
             }
         }
+
+        // 串口可选: 未指定串口时不写串口, 也不计丢弃 (仅监视/转发/保存模式)
+        if (m_cfg.comPort.isEmpty())
+            continue;
 
         if (!m_serial || !m_serial->isOpen()) {
             ++m_drop;

@@ -49,7 +49,8 @@ private slots:
     void parseRejects_data();
     void parseRejects();
     void diagnoseMessages();
-    void startWithoutPortFails();
+    void buildPollReply();
+    void startWithoutSerialSucceeds();
 };
 
 void TestArtNetCdcBridge::parseValidV14() {
@@ -166,15 +167,61 @@ void TestArtNetCdcBridge::diagnoseMessages() {
     QVERIFY(ArtNetCdcBridge::parseArtDmx(makeArtDmx(0, 0, 0, 4)));
 }
 
-void TestArtNetCdcBridge::startWithoutPortFails() {
+void TestArtNetCdcBridge::buildPollReply() {
+    const QByteArray reply =
+        ArtNetCdcBridge::buildArtPollReply(QHostAddress(QStringLiteral("192.168.10.23")),
+                                           quint16(ArtNet::DEFAULT_PORT));
+    // 总长 239 字节 (OLA artnet_reply_s 布局)
+    QCOMPARE(reply.size(), 239);
+    const auto *d = reinterpret_cast<const uchar *>(reply.constData());
+
+    // 头: ID + OpCode 0x2100 (小端)
+    QCOMPARE(std::memcmp(d, ArtNet::ID_STRING, 8), 0);
+    QCOMPARE(int(d[8]), 0x00);
+    QCOMPARE(int(d[9]), 0x21);
+
+    // IPAddr 192.168.10.23 (大端)
+    QCOMPARE(int(d[10]), 192);
+    QCOMPARE(int(d[11]), 168);
+    QCOMPARE(int(d[12]), 10);
+    QCOMPARE(int(d[13]), 23);
+
+    // Port 6454 小端 (0x1936 → 0x36, 0x19)
+    QCOMPARE(int(d[14]), 0x36);
+    QCOMPARE(int(d[15]), 0x19);
+
+    // 名称字段
+    const QString shortName = QString::fromLatin1(reply.mid(26, 18));
+    QVERIFY(shortName.startsWith(QStringLiteral("LightRec-CDC")));
+    const QString longName = QString::fromLatin1(reply.mid(44, 64));
+    QVERIFY(longName.startsWith(QStringLiteral("LightRecorder")));
+
+    // 端口声明: 1 个 output 端口正在接收数据
+    QCOMPARE(int(d[172]), 0x00);            // NumPorts hi
+    QCOMPARE(int(d[173]), 0x01);            // NumPorts lo
+    QCOMPARE(int(d[174]), 0x40);            // PortTypes[0]: output, DMX512
+    QCOMPARE(int(d[178]), 0x00);            // GoodInput[0]: 无输入
+    QCOMPARE(int(d[182]), 0x80);            // GoodOutput[0]: 正在接收数据
+
+    // BindIP 与 IPAddr 一致
+    QCOMPARE(int(d[207]), 192);
+    QCOMPARE(int(d[210]), 23);
+    QCOMPARE(int(d[211]), 0x01);            // BindIndex
+}
+
+void TestArtNetCdcBridge::startWithoutSerialSucceeds() {
+    // 串口可选: 未指定串口也应能启动监听 (仅监视/转发/落盘模式)
     ArtNetCdcBridge bridge;
     QSignalSpy errorSpy(&bridge, &ArtNetCdcBridge::errorOccurred);
 
     ArtNetCdcBridge::Config cfg;
     cfg.comPort.clear();
-    QVERIFY(!bridge.start(cfg));
+    cfg.listenPort = 26675;                    // 避开默认端口, 减少与其它测试冲突
+    QVERIFY(bridge.start(cfg));
+    QVERIFY(bridge.isRunning());
+    QCOMPARE(errorSpy.count(), 0);
+    bridge.stop();
     QVERIFY(!bridge.isRunning());
-    QCOMPARE(errorSpy.count(), 1);
 }
 
 QTEST_MAIN(TestArtNetCdcBridge)

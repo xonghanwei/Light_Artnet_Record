@@ -5162,8 +5162,8 @@ QWidget *ArtNetRecorderMainWindow::buildPageArtToDmx() {
 
 // ============================================================
 // 页面: Art-Net → COM(CDC) 原始包转发测试
-//   监听 ArtDmx 数据报, 把完整原始包 (19+N 字节) 直接写入 CDC 串口 (8N1),
-//   不生成 BREAK/MAB, 由 CDC 接收端自行解析 ArtDmx.
+//   监听 ArtDmx 数据报, 把完整原始包 (18 字节头 + Length 字节数据) 直接写入
+//   CDC 串口 (8N1), 不生成 BREAK/MAB, 由 CDC 接收端自行解析 ArtDmx.
 //   与 Art-Net→DMX512 桥接页相互独立, 可同时运行但需占用不同串口.
 // ============================================================
 QWidget *ArtNetRecorderMainWindow::buildPageArtToCdc() {
@@ -5173,9 +5173,12 @@ QWidget *ArtNetRecorderMainWindow::buildPageArtToCdc() {
     root->setSpacing(10);
 
     auto *hint = new QLabel(tr("Art-Net → COM(CDC) 原始包转发测试 — 监听 ArtDmx 数据报, "
-                               "把收到的完整原始包 (Art-Net 头 + Length + 起始码 + 通道数据, 共 19+N 字节) "
+                               "把收到的完整原始包 (18 字节固定头 + Length 字节数据, 整包 20–530) "
                                "原样写入所选 CDC 串口. 串口固定 8N1 (8 数据位 / 1 停止位 / 无校验 / 无流控), "
                                "波特率 9600–921600, 不生成 DMX512 BREAK/MAB; 接收端可自行按 ArtDmx 解析. "
+                               "串口可不选: 只要勾选「同时保存 ArtRec 文件」即可纯落盘录制, 或只填 UDP 转发 IP 做镜像转发 "
+                               "(三者至少启用一项). "
+                               "收到控台 ArtPoll 查询时按标准格式回复 ArtPollReply (可关闭). "
                                "可配置 UDP 转发 IP/端口把收到的原始包镜像到其它主机或组播组 (IP 留空 = 不转发). "
                                "勾选下方选项可把收到的数据接入「实时输入」页、把写出的数据接入「实时输出」页; "
                                "勾选「同时保存 ArtRec 文件」会把收到的原始包逐包写入 .artrec (帧率可选)."));
@@ -5226,6 +5229,8 @@ QWidget *ArtNetRecorderMainWindow::buildPageArtToCdc() {
     m_cdcFeedIn->setChecked(true);
     m_cdcFeedOut = new QCheckBox(tr("转发数据 → 实时输出页"));
     m_cdcFeedOut->setChecked(true);
+    m_cdcReplyPoll = new QCheckBox(tr("收到 ArtPoll 时回复 (标准 ArtPollReply)"));
+    m_cdcReplyPoll->setChecked(true);
 
     // ---- 可选: 同时保存 ArtRec (逐包) ----
     m_cdcSaveFile = new QCheckBox(tr("同时保存 ArtRec 文件"));
@@ -5277,6 +5282,8 @@ QWidget *ArtNetRecorderMainWindow::buildPageArtToCdc() {
     rowBtn->addSpacing(10);
     rowBtn->addWidget(m_cdcFeedOut);
     rowBtn->addSpacing(10);
+    rowBtn->addWidget(m_cdcReplyPoll);
+    rowBtn->addSpacing(10);
     rowBtn->addWidget(btnRefresh);
     cfg->addLayout(rowBtn, 3, 0, 1, 5);
 
@@ -5317,6 +5324,7 @@ QWidget *ArtNetRecorderMainWindow::buildPageArtToCdc() {
     makeStat(tr("写入串口包"),     &m_lblCdcTx,      st, 0, 1);
     makeStat(tr("丢弃包"),         &m_lblCdcDropped, st, 0, 2);
     makeStat(tr("UDP 转发包"),     &m_lblCdcUdpFwd,  st, 0, 3);
+    makeStat(tr("ArtPoll 应答"),   &m_lblCdcPoll,    st, 0, 4);
     makeStat(tr("写入字节"),       &m_lblCdcBytes,   st, 1, 0);
     makeStat(tr("最近 Universe"),  &m_lblCdcLastUni, st, 1, 1);
     makeStat(tr("已存 ArtRec 包"), &m_lblCdcSaved,   st, 1, 2);
@@ -5378,6 +5386,7 @@ QWidget *ArtNetRecorderMainWindow::buildPageArtToCdc() {
         if (m_lblCdcTx)      m_lblCdcTx->setText(QString::number(m_cdcBridge->packetsForwarded()));
         if (m_lblCdcDropped) m_lblCdcDropped->setText(QString::number(m_cdcBridge->packetsDropped()));
         if (m_lblCdcUdpFwd)  m_lblCdcUdpFwd->setText(QString::number(m_cdcBridge->udpForwarded()));
+        if (m_lblCdcPoll)    m_lblCdcPoll->setText(QString::number(m_cdcBridge->pollReplies()));
         if (m_lblCdcBytes)   m_lblCdcBytes->setText(QString::number(m_cdcBridge->bytesForwarded()));
         if (m_lblCdcSaved)
             m_lblCdcSaved->setText(QString::number(m_cdcRecorder ? m_cdcRecorder->packetsWritten() : 0));
@@ -5414,21 +5423,28 @@ void ArtNetRecorderMainWindow::startArtToCdc() {
     if (!m_cdcBridge) return;
 
     const QString portName = m_cdcPort ? m_cdcPort->currentData().toString() : QString();
-    if (portName.isEmpty()) {
-        appendLog(tr("Art-Net→CDC: 请先选择目标 CDC 串口 (无可用串口时点「刷新串口」)"), "warn");
+    const bool saveFile = m_cdcSaveFile && m_cdcSaveFile->isChecked();
+    const QString fwdIp = m_cdcFwdIp ? m_cdcFwdIp->text().trimmed() : QString();
+
+    // 串口可选: 串口 / UDP 转发 / 保存文件 至少启用一项
+    if (portName.isEmpty() && fwdIp.isEmpty() && !saveFile) {
+        appendLog(tr("Art-Net→CDC: 请选择目标 CDC 串口, 或设置 UDP 转发 IP, "
+                     "或勾选「同时保存 ArtRec 文件」(三者至少一项)"), "warn");
         return;
     }
 
     ArtNetCdcBridge::Config cfg;
-    cfg.comPort = portName;
+    cfg.comPort = portName;   // 可为空 = 不写串口
 
-    bool baudOk = false;
-    const int baud = m_cdcBaud ? m_cdcBaud->currentText().trimmed().toInt(&baudOk) : 0;
-    if (!baudOk || baud < 9600 || baud > 921600) {
-        appendLog(tr("Art-Net→CDC: 波特率需在 9600–921600 之间"), "warn");
-        return;
+    if (!portName.isEmpty()) {
+        bool baudOk = false;
+        const int baud = m_cdcBaud ? m_cdcBaud->currentText().trimmed().toInt(&baudOk) : 0;
+        if (!baudOk || baud < 9600 || baud > 921600) {
+            appendLog(tr("Art-Net→CDC: 波特率需在 9600–921600 之间"), "warn");
+            return;
+        }
+        cfg.baudRate = baud;
     }
-    cfg.baudRate = baud;
 
     cfg.listenPort = quint16(m_cdcListenPort ? m_cdcListenPort->value() : ArtNet::DEFAULT_PORT);
     cfg.listenAddress = m_cdcListenIp ? m_cdcListenIp->text().trimmed() : QStringLiteral("0.0.0.0");
@@ -5436,6 +5452,9 @@ void ArtNetRecorderMainWindow::startArtToCdc() {
     // 可选 UDP 镜像转发: IP 留空 = 不转发
     cfg.udpForwardAddress = m_cdcFwdIp ? m_cdcFwdIp->text().trimmed() : QString();
     cfg.udpForwardPort = quint16(m_cdcFwdPort ? m_cdcFwdPort->value() : 0);
+
+    // ArtPoll 标准应答开关
+    cfg.replyPoll = !m_cdcReplyPoll || m_cdcReplyPoll->isChecked();
 
     m_cdcLastUni = 0;
     m_cdcDropReason.clear();

@@ -645,6 +645,7 @@ private:
     QComboBox   *m_cdcBaud        = nullptr;
     QComboBox   *m_cdcFps         = nullptr;   // ArtRec 录制帧率
     QCheckBox   *m_cdcFeedIn      = nullptr;   // 接收数据 → 实时输入页
+    QCheckBox   *m_cdcReplyPoll   = nullptr;   // 收到 ArtPoll 时回复 ArtPollReply
     QCheckBox   *m_cdcFeedOut     = nullptr;   // 转发数据 → 实时输出页
     QCheckBox   *m_cdcSaveFile    = nullptr;   // 同时保存 ArtRec 文件
     QLineEdit   *m_cdcFilePath    = nullptr;   // ArtRec 保存路径
@@ -658,6 +659,7 @@ private:
     QLabel      *m_lblCdcBytes    = nullptr;
     QLabel      *m_lblCdcLastUni  = nullptr;
     QLabel      *m_lblCdcUdpFwd   = nullptr;   // UDP 转发包数
+    QLabel      *m_lblCdcPoll     = nullptr;   // ArtPollReply 发送数
     ArtNetCdcBridge *m_cdcBridge  = nullptr;
     quint16      m_cdcLastUni     = 0;
     qint64       m_cdcDropLogMs   = 0;      // 丢弃日志限流窗口

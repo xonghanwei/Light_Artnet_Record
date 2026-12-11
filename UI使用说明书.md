@@ -60,7 +60,7 @@ cmake --build build --target artnet_recorder_ui     # 构建
 | 8 | RDM 测试 | ArtRDM 请求/应答测试：发现设备、GET DEVICE_INFO、应答监视（见附录 B.9） |
 | 9 | DMX512 测试 | 独立串口测试：发送、环回比对、时序测量、走灯，可同步到实时输入/输出页（见附录 B.10） |
 | 10 | Art-Net 转 DMX | 接收 ArtDMX 并按域过滤，转换为 DMX512 串口帧输出（见附录 B.11） |
-| 11 | Art-Net 转 CDC | 接收 ArtDMX 原始包（协议口径：18 字节头 + Length 数据，Length 偶数 2–512，整包 20–530），原样写入 CDC 串口（8N1，9600–921600，不做 BREAK/编码），可配置 UDP 转发 IP/端口镜像原始包，可接入实时输入/输出页，并可同时保存 ArtRec（帧率可选） |
+| 11 | Art-Net 转 CDC | 接收 ArtDMX 原始包（协议口径：18 字节头 + Length 数据，Length 偶数 2–512，整包 20–530），原样写入 CDC 串口（8N1，9600–921600，不做 BREAK/编码）；串口可不选——勾选「同时保存 ArtRec 文件」即可纯落盘，或只填 UDP 转发 IP 做镜像转发（串口/转发/文件至少一项）；收到 ArtPoll 按标准回复 ArtPollReply（可关闭），可接入实时输入/输出页，ArtRec 帧率可选 |
 | 12 | DMX 转 Art-Net | 串口接收 DMX512 帧，转换为 ArtDMX 数据报发送（见附录 B.12） |
 | 13 | NPU 转 DMX | 接收 NPU 协议帧，转换为 DMX512 串口帧输出（与 Art-Net→DMX 同构） |
 | 14 | sACN 转 DMX | 接收 E1.31 sACN 组播/单播包，转换为 DMX512 串口帧输出（见附录 B.13） |

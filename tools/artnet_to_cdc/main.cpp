@@ -49,7 +49,11 @@ int main(int argc, char *argv[]) {
         {"u", "universe"}, "只转发指定 Universe, 逗号分隔, 支持 0x 前缀", "list");
     const QCommandLineOption optForward(
         {"f", "forward"}, "UDP 镜像转发目标 ip:port (单播/广播/组播组), 如 192.168.1.50:6454", "ip:port");
-    parser.addOptions({optPort, optBaud, optListen, optAddress, optUniverse, optForward});
+    const QCommandLineOption optNoReplyPoll(
+        QStringList(QStringLiteral("no-reply-poll")),
+        "不回复控台的 ArtPoll 查询 (默认按标准回复 ArtPollReply)");
+    parser.addOptions({optPort, optBaud, optListen, optAddress, optUniverse, optForward,
+                       optNoReplyPoll});
     parser.process(app);
 
     const QString comPort = parser.value(optPort).trimmed();
@@ -136,6 +140,7 @@ int main(int argc, char *argv[]) {
     cfg.universeFilter = universeFilter;
     cfg.udpForwardAddress = fwdAddress;
     cfg.udpForwardPort = quint16(fwdPort);
+    cfg.replyPoll = !parser.isSet(optNoReplyPoll);
 
     if (!bridge.start(cfg)) return 1;
 
@@ -144,10 +149,11 @@ int main(int argc, char *argv[]) {
 
     QTimer statsTimer;
     QObject::connect(&statsTimer, &QTimer::timeout, [&bridge] {
-        out() << QString("rx=%1 tx=%2 fwd=%3 drop=%4 bytes=%5")
+        out() << QString("rx=%1 tx=%2 fwd=%3 poll=%4 drop=%5 bytes=%6")
                      .arg(bridge.packetsReceived())
                      .arg(bridge.packetsForwarded())
                      .arg(bridge.udpForwarded())
+                     .arg(bridge.pollReplies())
                      .arg(bridge.packetsDropped())
                      .arg(bridge.bytesForwarded())
               << "\n";
@@ -167,10 +173,11 @@ int main(int argc, char *argv[]) {
 
     app.exec();
 
-    out() << QString("结束: rx=%1 tx=%2 fwd=%3 drop=%4 bytes=%5")
+    out() << QString("结束: rx=%1 tx=%2 fwd=%3 poll=%4 drop=%5 bytes=%6")
                  .arg(bridge.packetsReceived())
                  .arg(bridge.packetsForwarded())
                  .arg(bridge.udpForwarded())
+                 .arg(bridge.pollReplies())
                  .arg(bridge.packetsDropped())
                  .arg(bridge.bytesForwarded())
           << "\n";

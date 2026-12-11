@@ -29,19 +29,20 @@ class ArtNetCdcBridge : public QObject {
     Q_OBJECT
 public:
     struct Config {
-        QString comPort;                 // "COM5" / "/dev/ttyACM0"
+        QString comPort;                 // 可留空 = 不写串口 (仅 UDP 转发/监视/落盘)
         qint32  baudRate = 115200;
         quint16 listenPort = ArtNet::DEFAULT_PORT;
         QString listenAddress = QStringLiteral("0.0.0.0");
         QList<quint16> universeFilter;   // 空 = 全部
         QString udpForwardAddress;       // 空 = 不转发; 单播 IP / 广播 / 组播组
         quint16 udpForwardPort = 0;      // 转发目标 UDP 端口 (地址非空时必填)
+        bool replyPoll = true;           // 收到 ArtPoll 时按标准回复 ArtPollReply
     };
 
     explicit ArtNetCdcBridge(QObject *parent = nullptr);
     ~ArtNetCdcBridge() override;
 
-    /** @brief 打开串口并开始监听; 失败时返回 false 并经 errorOccurred 给出原因 */
+    /** @brief 开始监听 (串口可选); 失败时返回 false 并经 errorOccurred 给出原因 */
     bool start(const Config &cfg);
     void stop();
     bool isRunning() const;
@@ -51,6 +52,18 @@ public:
     quint64 packetsDropped() const { return m_drop; }
     quint64 bytesForwarded() const { return m_bytes; }
     quint64 udpForwarded() const { return m_udpTx; }
+    quint64 pollReplies() const { return m_pollTx; }
+
+    /**
+     * @brief 构造标准 ArtPollReply (239 字节, Art-Net 4 布局)
+     * @param localIp   本机 IP (填入 IPAddr 与 BindIP 字段)
+     * @param boundPort 监听端口 (填入 Port 与 BindPort 字段)
+     * @return 应答包; Port1 声明为 output (0x40) 且正在接收数据 (0x80)
+     * @note 布局依据 Art-Net 4 规范 / OLA 实现: ShortName@26, LongName@44,
+     *       NodeReport@108, NumPorts@172, PortTypes@174, GoodOutput@182,
+     *       Style@200, MAC@201, BindIP@207, BindIndex@211, Status2@212
+     */
+    static QByteArray buildArtPollReply(const QHostAddress &localIp, quint16 boundPort);
 
     /**
      * @brief 纯逻辑: 校验 ArtDmx 数据报并解析 Universe/Length
@@ -73,7 +86,7 @@ public:
 
 signals:
     /// 收到合法 ArtDmx (已通过 Universe 过滤); dmx 为第 19 字节起的通道数据,
-    /// rawPacket 为完整原始数据报 (供 ArtRec 逐包保存)
+    /// rawPacket 为完整原始数据报 (供 ArtRec 逐包保存; 未指定串口时也可用)
     void packetReceived(quint16 universe, int length, const QByteArray &dmx,
                         const QByteArray &rawPacket);
     /// 原始包已成功写入 CDC 串口 (供实时输出监视)
@@ -87,18 +100,22 @@ private slots:
 
 private:
     void release();   // 关闭并释放 socket/串口 (不改变统计)
+    void sendPollReply(const QHostAddress &senderAddr);
 
     QUdpSocket *m_socket = nullptr;
     QSerialPort *m_serial = nullptr;
     Config m_cfg;
     QHostAddress m_fwdAddr;          // UDP 转发目标 (m_forwardEnabled 时有效)
     bool m_forwardEnabled = false;
+    QHostAddress m_localIp;          // 本机 IP (ArtPollReply 携带)
     quint64 m_rx = 0;
     quint64 m_tx = 0;
     quint64 m_drop = 0;
     quint64 m_udpTx = 0;
+    quint64 m_pollTx = 0;
     quint64 m_bytes = 0;
     qint64 m_udpFwdErrMs = 0;        // UDP 转发失败日志限流窗口
+    qint64 m_pollErrMs = 0;          // ArtPollReply 失败日志限流窗口
 };
 
 #endif // ARTNET_CDC_BRIDGE_H
