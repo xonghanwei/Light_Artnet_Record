@@ -90,9 +90,9 @@ private slots:
         packet.resize(int(receiver.pendingDatagramSize()));
         QCOMPARE(receiver.readDatagram(packet.data(), packet.size()),
                  qint64(packet.size()));
-        QVERIFY(packet.size() >= 19 + 512);
+        QVERIFY(packet.size() >= 18 + 512);
         QCOMPARE(packet.left(8), QByteArray("Art-Net\0", 8));
-        QCOMPARE(int(quint8(packet.at(19))), 0x7F);
+        QCOMPARE(int(quint8(packet.at(18))), 0x7F);   // 通道 0 自 [18] 起
 
         mgr.stop();
         QVERIFY(!mgr.isDmxDegraded());

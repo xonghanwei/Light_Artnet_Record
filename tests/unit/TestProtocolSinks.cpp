@@ -35,9 +35,8 @@ struct ArtNetDmxRxPacket {
     quint8   netSubNet;       // d[15]: Net<<4 | SubNet
     quint8   lengthHi;        // DMX 长度 (大端)
     quint8   lengthLo;
-    quint8   startCode;       // d[18]: DMX 起始码 (0x00)
-    quint8   dmxData[512];    // d[19..]: 通道数据
-}; // 总计 531 bytes
+    quint8   dmxData[512];    // d[18..]: DMX 数据 (无起始码)
+}; // 总计 530 bytes
 #pragma pack(pop)
 
 #pragma pack(push, 1)

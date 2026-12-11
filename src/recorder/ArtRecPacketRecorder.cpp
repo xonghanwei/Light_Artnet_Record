@@ -62,14 +62,15 @@ bool ArtRecPacketRecorder::isRecording() const {
 bool ArtRecPacketRecorder::recordPacket(const QByteArray &rawPacket, qint64 timestampUs) {
     if (!isRecording()) return false;
 
-    // 与 ArtRec 写入器一致的 ArtDmx 口径, 避免写出空帧
-    if (rawPacket.size() < 19) {
+    // 与 ArtNetCdcBridge 一致的 ArtDmx 口径: 18 字节固定头 + Length 字节数据,
+    // Length 偶数 2..512, 整包 = 18 + Length (20..530), 无起始码
+    if (rawPacket.size() < 18) {
         ++m_skipped;
         return false;
     }
     const auto *d = reinterpret_cast<const quint8 *>(rawPacket.constData());
     const int len = int((d[16] << 8) | d[17]);
-    if (len < 2 || len > 512 || (len & 1) != 0 || rawPacket.size() < 19 + len) {
+    if (len < 2 || len > 512 || (len & 1) != 0 || rawPacket.size() != 18 + len) {
         ++m_skipped;
         return false;
     }

@@ -43,10 +43,10 @@ QSet<int> drainUniverses(QUdpSocket& socket, int waitMs, bool* allZero = nullptr
             if (universe >= 0) {
                 seen.insert(universe);
                 if (allZero) {
-                    if (packet.size() < 531) {
+                    if (packet.size() < 530) {
                         *allZero = false;
                     } else {
-                        for (int i = 19; i < 531; ++i) {
+                        for (int i = 18; i < 530; ++i) {
                             if (packet.at(i) != '\0') {
                                 *allZero = false;
                                 break;

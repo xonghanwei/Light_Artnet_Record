@@ -2196,13 +2196,13 @@ ANS_API int ans_selftest(void) {
     }
 
     // 取最后一个 ArtDmx 包的 CH1 值
-    // 线上格式 (commit 03875f7 起): d[18]=DMX 起始码 0x00, 通道数据自 d[19] 起
+    // 线上格式: 18 字节固定头, 通道数据自 d[18] 起 (无起始码, 512 通道整包 530 字节)
     auto ch1Of = [](const QByteArray &p) -> int {
-        if (p.size() < 19 + 512) return -1;
+        if (p.size() < 18 + 512) return -1;
         if (std::memcmp(p.constData(), "Art-Net\0", 8) != 0) return -1;
         const auto *d = reinterpret_cast<const uchar*>(p.constData());
         if (quint16(d[8] | (d[9] << 8)) != 0x5000) return -1;
-        return int(d[19]);
+        return int(d[18]);
     };
     auto drainRx = [&rx]() {
         while (rx.hasPendingDatagrams()) {

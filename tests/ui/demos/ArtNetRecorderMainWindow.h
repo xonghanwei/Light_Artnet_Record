@@ -639,6 +639,8 @@ private:
 
     QLineEdit   *m_cdcListenIp    = nullptr;
     QSpinBox    *m_cdcListenPort  = nullptr;
+    QLineEdit   *m_cdcFwdIp       = nullptr;   // UDP 转发目标 IP (空 = 不转发)
+    QSpinBox    *m_cdcFwdPort     = nullptr;   // UDP 转发目标端口
     QComboBox   *m_cdcPort        = nullptr;
     QComboBox   *m_cdcBaud        = nullptr;
     QComboBox   *m_cdcFps         = nullptr;   // ArtRec 录制帧率
@@ -655,6 +657,7 @@ private:
     QLabel      *m_lblCdcDropped  = nullptr;
     QLabel      *m_lblCdcBytes    = nullptr;
     QLabel      *m_lblCdcLastUni  = nullptr;
+    QLabel      *m_lblCdcUdpFwd   = nullptr;   // UDP 转发包数
     ArtNetCdcBridge *m_cdcBridge  = nullptr;
     quint16      m_cdcLastUni     = 0;
     qint64       m_cdcDropLogMs   = 0;      // 丢弃日志限流窗口

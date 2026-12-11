@@ -224,7 +224,7 @@ private slots:
         QUdpSocket sender;
         sender.bind();
 
-        QByteArray pkt(531, 0);   // 18 字节头 + 起始码 + 512 通道
+        QByteArray pkt(530, 0);   // 18 字节头 + 512 通道 (无起始码)
         std::memcpy(pkt.data(), "Art-Net\0", 8);
         pkt[8] = 0x00; pkt[9] = 0x50;     // OpCode ArtDMX
         pkt[10] = 14;                      // ProtVer
@@ -235,8 +235,8 @@ private slots:
         pkt[16] = quint8((512 >> 8) & 0xFF); // 高字节 = 2
         pkt[17] = quint8(512 & 0xFF);        // 低字节 = 0
 
-        // DMX 数据: [18]=起始码(0), 通道 0 = 88 在 [19]
-        pkt[19] = 88;
+        // DMX 数据: 通道 0 = 88 在 [18] (18 字节头后直接跟随)
+        pkt[18] = 88;
 
         sender.writeDatagram(pkt, QHostAddress("127.0.0.1"), 27401);
 

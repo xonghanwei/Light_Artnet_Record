@@ -145,14 +145,17 @@ void ArtNetReceiver::processPacket(const QNetworkDatagram &datagram) {
             // 检查 Universe 过滤
             if (isUniverseFiltered(frame.universe)) break;
             
-            // 读取 DMX 数据: [18] 是 DMX 起始码 (0x00), 通道数据从 [19] 开始
-            // (与桥接/测试页解码一致; 若从 18 取会把起始码当成通道 1, 全部通道右移 1 位)
-            int dmxOffset = 19;
-            int dmxLen = qMin(int(frame.length), int(ArtNet::DMX_CHANNEL_COUNT));
-            dmxLen = qMin(dmxLen, packetData.size() - dmxOffset);
-            
+            // DMX 数据: 协议依据为 18 字节固定头 + Length 字节数据 (无起始码),
+            // Length 偶数 2..512, 整包 = 18 + Length (20..530);
+            // 含起始码的旧 19+N 口径 (531B) 在此被拒绝
+            if (frame.length < 2 || frame.length > quint16(ArtNet::DMX_CHANNEL_COUNT)
+                || (frame.length & 1) != 0
+                || packetData.size() != 18 + int(frame.length))
+                break;
+
+            const int dmxLen = qMin(int(frame.length), int(ArtNet::DMX_CHANNEL_COUNT));
             if (dmxLen > 0) {
-                std::memcpy(frame.dmxData, raw + dmxOffset, dmxLen);
+                std::memcpy(frame.dmxData, raw + 18, dmxLen);
             }
             
             emit dmxFrameReceived(frame);

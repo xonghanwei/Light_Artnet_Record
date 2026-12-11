@@ -13,7 +13,8 @@
  * 同一时码的相邻帧由格式层保留最后一帧 (与常规录制行为一致).
  * 输出为 v2 容器 (0x0201), 协议 = Art-Net, 无端点表, 可直接用现有播放/文件页读取.
  *
- * 仅接受 ArtDmx 口径合法的包: Length 为偶数 2..512 且包长 >= 19 + Length.
+ * 仅接受 ArtDmx 口径合法的包: 18 字节固定头 + Length 字节数据,
+ * Length 偶数 2..512, 整包 = 18 + Length (20..530), 无起始码.
  */
 class ArtRecPacketRecorder : public QObject {
     Q_OBJECT

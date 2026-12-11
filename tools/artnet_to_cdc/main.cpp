@@ -1,7 +1,8 @@
 // artnet_to_cdc - Art-Net → COM(CDC) 测试工具
 //
-// 监听 ArtDmx 数据报, 把完整原始包 (19+N 字节) 直接写入 CDC 串口 (8N1),
-// 供接 USB-CDC 的接收端按 ArtDmx 自行解析. 不生成 DMX512 BREAK/MAB.
+// 监听 ArtDmx 数据报, 把完整原始包 (18 字节头 + Length 字节数据, 整包 20..530)
+// 直接写入 CDC 串口 (8N1), 供接 USB-CDC 的接收端按 ArtDmx 自行解析.
+// 不生成 DMX512 BREAK/MAB.
 #include <QCoreApplication>
 #include <QCommandLineParser>
 #include <QCommandLineOption>
@@ -46,7 +47,9 @@ int main(int argc, char *argv[]) {
         {"a", "address"}, "监听地址 (0.0.0.0 或 239.x 组播)", "ip", "0.0.0.0");
     const QCommandLineOption optUniverse(
         {"u", "universe"}, "只转发指定 Universe, 逗号分隔, 支持 0x 前缀", "list");
-    parser.addOptions({optPort, optBaud, optListen, optAddress, optUniverse});
+    const QCommandLineOption optForward(
+        {"f", "forward"}, "UDP 镜像转发目标 ip:port (单播/广播/组播组), 如 192.168.1.50:6454", "ip:port");
+    parser.addOptions({optPort, optBaud, optListen, optAddress, optUniverse, optForward});
     parser.process(app);
 
     const QString comPort = parser.value(optPort).trimmed();
@@ -83,6 +86,26 @@ int main(int argc, char *argv[]) {
         universeFilter << quint16(uni);
     }
 
+    // 可选 UDP 镜像转发: ip:port (最后一个冒号分隔, 兼容 IPv6 字面量)
+    QString fwdAddress;
+    uint fwdPort = 0;
+    const QString fwdSpec = parser.value(optForward).trimmed();
+    if (!fwdSpec.isEmpty()) {
+        const int colon = fwdSpec.lastIndexOf(':');
+        if (colon <= 0) {
+            err() << "错误: 转发目标格式应为 ip:port: " << fwdSpec << "\n";
+            err().flush();
+            return 2;
+        }
+        fwdAddress = fwdSpec.left(colon).trimmed();
+        fwdPort = fwdSpec.mid(colon + 1).toUInt(&ok);
+        if (!ok || fwdPort == 0 || fwdPort > 65535 || fwdAddress.isEmpty()) {
+            err() << "错误: 转发目标无效: " << fwdSpec << "\n";
+            err().flush();
+            return 2;
+        }
+    }
+
     ArtNetCdcBridge bridge;
     QSet<QString> seenDropReasons;
 
@@ -111,6 +134,8 @@ int main(int argc, char *argv[]) {
     cfg.listenPort = quint16(listenPort);
     cfg.listenAddress = parser.value(optAddress).trimmed();
     cfg.universeFilter = universeFilter;
+    cfg.udpForwardAddress = fwdAddress;
+    cfg.udpForwardPort = quint16(fwdPort);
 
     if (!bridge.start(cfg)) return 1;
 
@@ -119,9 +144,10 @@ int main(int argc, char *argv[]) {
 
     QTimer statsTimer;
     QObject::connect(&statsTimer, &QTimer::timeout, [&bridge] {
-        out() << QString("rx=%1 tx=%2 drop=%3 bytes=%4")
+        out() << QString("rx=%1 tx=%2 fwd=%3 drop=%4 bytes=%5")
                      .arg(bridge.packetsReceived())
                      .arg(bridge.packetsForwarded())
+                     .arg(bridge.udpForwarded())
                      .arg(bridge.packetsDropped())
                      .arg(bridge.bytesForwarded())
               << "\n";
@@ -141,9 +167,10 @@ int main(int argc, char *argv[]) {
 
     app.exec();
 
-    out() << QString("结束: rx=%1 tx=%2 drop=%3 bytes=%4")
+    out() << QString("结束: rx=%1 tx=%2 fwd=%3 drop=%4 bytes=%5")
                  .arg(bridge.packetsReceived())
                  .arg(bridge.packetsForwarded())
+                 .arg(bridge.udpForwarded())
                  .arg(bridge.packetsDropped())
                  .arg(bridge.bytesForwarded())
           << "\n";

@@ -375,8 +375,9 @@ bool ArtRecReader::readNextFrameV2(qint64 &frameIndex, qint64 &timestampUs,
             m_universes.append(UniverseEntry(port, 512));
             m_header.universeCount = quint16(m_universes.size());
         }
-        const quint16 protVer = quint16((quint16(quint8(p.at(10))) << 8) | quint8(p.at(11)));
-        const int dataOff = (protVer >= 14) ? 19 : 18;
+        // 协议依据: 18 字节固定头, DMX 数据自 [18] 起 (无起始码);
+        // 旧 19+N 口径 (ProtVer14 起始码独立) 已弃用
+        const int dataOff = 18;
         const int dataLen = qBound(0, p.size() - dataOff, 512);
         universeData.insert(idx, p.mid(dataOff, dataLen));
     }

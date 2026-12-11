@@ -25,7 +25,7 @@
 static QByteArray makeArtNetDmxPacket(quint16 universe, quint8 sequence,
                                       const QByteArray &dmxData) {
     QByteArray packet;
-    packet.resize(19 + 512);   // 18 头 + DMX 起始码 + 512 通道
+    packet.resize(18 + 512);   // 18 字节头 + 512 通道 (无起始码)
     char *raw = packet.data();
 
     // ID: "Art-Net\0"
@@ -54,11 +54,10 @@ static QByteArray makeArtNetDmxPacket(quint16 universe, quint8 sequence,
     raw[16] = quint8((len >> 8) & 0xFF);
     raw[17] = quint8(len & 0xFF);
 
-    // DMX 起始码 [18] (0x00=DMX512), 通道数据从 [19] 开始
-    raw[18] = 0;
-    std::memset(raw + 19, 0, 512);
+    // DMX 数据自 [18] 起 (18 字节头后直接跟随, 无起始码)
+    std::memset(raw + 18, 0, 512);
     if (!dmxData.isEmpty()) {
-        std::memcpy(raw + 19, dmxData.constData(), len);
+        std::memcpy(raw + 18, dmxData.constData(), len);
     }
 
     return packet;

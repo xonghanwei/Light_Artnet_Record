@@ -10,9 +10,9 @@
 
 namespace {
 
-// 由 universe(Port-Address) + 512 通道数据构造完整 ArtDmx 包 (ProtVer 14, 531B)
+// 由 universe(Port-Address) + 512 通道数据构造完整 ArtDmx 包 (530B: 18 字节头 + 512 数据)
 QByteArray buildArtDmx(quint16 universe, const QByteArray &dmx) {
-    QByteArray pkt(19 + 512, '\0');
+    QByteArray pkt(18 + 512, '\0');
     std::memcpy(pkt.data(), "Art-Net\0", 8);
     pkt[8]  = 0x00; pkt[9] = 0x50;          // OpCode 0x5000
     pkt[10] = 0x00; pkt[11] = 0x0E;         // ProtVer 14
@@ -21,9 +21,8 @@ QByteArray buildArtDmx(quint16 universe, const QByteArray &dmx) {
     pkt[14] = char(universe & 0xFF);         // SubUni
     pkt[15] = char((universe >> 8) & 0x7F);  // Net
     pkt[16] = 0x02; pkt[17] = 0x00;         // Length 512 (大端)
-    pkt[18] = 0x00;                          // Start Code
     const int n = qMin(dmx.size(), 512);
-    if (n > 0) std::memcpy(pkt.data() + 19, dmx.constData(), n);
+    if (n > 0) std::memcpy(pkt.data() + 18, dmx.constData(), n);
     return pkt;
 }
 

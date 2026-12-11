@@ -23,8 +23,7 @@ struct ArtNetDmxTxPacket {
     uint8_t  netSubNet = 0;             // d[15]: Net<<4 | SubNet
     uint8_t  lengthHi = 0x02;           // DMX 长度 (大端, 默认 512)
     uint8_t  lengthLo = 0x00;
-    uint8_t  startCode = 0x00;          // d[18]: DMX 起始码 (0x00=DMX512, 规范要求)
-    uint8_t  dmxData[512] = {0};        // d[19..]: 通道数据
+    uint8_t  dmxData[512] = {0};        // d[18..]: DMX 数据 (18 字节头后直接跟随, 无起始码)
 
     void setUniverse(uint16_t u) {
         // Art-Net V1.4 打包: d[14]=SubUni, d[15]=Net<<4|SubNet

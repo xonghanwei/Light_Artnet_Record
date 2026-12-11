@@ -99,7 +99,7 @@ private slots:
 
         // 快速发 N 帧 (UDP 不保证顺序, 多发几个)
         for (int i = 0; i < 10; i++) {
-            QByteArray pkt(531, 0);   // 18 字节头 + 起始码 + 512 通道
+            QByteArray pkt(530, 0);   // 18 字节头 + 512 通道 (无起始码)
             std::memcpy(pkt.data(), "Art-Net\0", 8);
             pkt[8] = 0x00; pkt[9] = 0x50; pkt[10] = 14;
             pkt[12] = quint8(i + 1);
@@ -107,7 +107,7 @@ private slots:
             pkt[15] = quint8((testUni >> 8) & 0xFF);
             pkt[16] = quint8((512 >> 8) & 0xFF);  // Length 大端: 高字节
             pkt[17] = quint8(512 & 0xFF);          // Length 大端: 低字节
-            std::memcpy(pkt.data() + 19, dmx.constData(), 512);   // [18]=起始码
+            std::memcpy(pkt.data() + 18, dmx.constData(), 512);   // 数据自 [18] 起
             sender.writeDatagram(pkt, QHostAddress("127.0.0.1"), 26674);
         }
 
@@ -170,7 +170,7 @@ private slots:
 
         // 发 uni0 (应被过滤) + uni1 (应被录)
         auto send = [&](quint16 u, quint8 v) {
-            QByteArray pkt(531, 0);   // 18 字节头 + 起始码 + 512 通道
+            QByteArray pkt(530, 0);   // 18 字节头 + 512 通道 (无起始码)
             std::memcpy(pkt.data(), "Art-Net\0", 8);
             pkt[8] = 0; pkt[9] = 0x50; pkt[10] = 14;
             pkt[14] = quint8(u & 0xFF);
@@ -178,7 +178,7 @@ private slots:
             pkt[16] = quint8((512 >> 8) & 0xFF);  // Length 大端: 高字节
             pkt[17] = quint8(512 & 0xFF);          // Length 大端: 低字节
             QByteArray d(512, v);
-            std::memcpy(pkt.data() + 19, d.constData(), 512);     // [18]=起始码
+            std::memcpy(pkt.data() + 18, d.constData(), 512);     // 数据自 [18] 起
             sender.writeDatagram(pkt, QHostAddress("127.0.0.1"), 26675);
         };
         for (int i = 0; i < 10; i++) {
@@ -245,15 +245,15 @@ private slots:
             QHostAddress src; quint16 sp = 0;
             rx.readDatagram(pkt.data(), pkt.size(), &src, &sp);
         }
-        if (pkt.size() < 19 + 512) {
+        if (pkt.size() < 18 + 512) {
             qDebug() << "rx state=" << rx.state() << "localPort=" << rx.localPort()
                      << "pktSize=" << pkt.size();
         }
-        QVERIFY(pkt.size() >= 19 + 512);
+        QVERIFY(pkt.size() >= 18 + 512);
         QCOMPARE(qstrncmp(pkt.constData(), "Art-Net\0", 8), 0);
         QCOMPARE(quint8(pkt.at(9)), quint8(0x50));   // OpCode = ArtDmx
         bool allZero = true;
-        for (int i = 19; i < pkt.size(); ++i) {
+        for (int i = 18; i < pkt.size(); ++i) {
             if (uchar(pkt.at(i)) != 0) { allZero = false; break; }
         }
         QVERIFY2(allZero, "黑场包 512 通道应全为 0");

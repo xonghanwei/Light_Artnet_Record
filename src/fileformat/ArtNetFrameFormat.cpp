@@ -21,22 +21,16 @@ inline quint16 readVersion(const QByteArray &head) {
     return getU16le(head.constData() + 8);
 }
 
-// ArtDmx 基本校验 (ID / OpCode / 长度口径), 并返回可替换 Sequence 的包
+// ArtDmx 基本校验 (ID / OpCode / 长度口径), 并返回可替换 Sequence 的包.
+// 协议依据: 18 字节固定头 + Length 字节 DMX 数据, Length 偶数 2..512,
+// 整包 = 18 + Length (20..530 字节), 无起始码.
 bool validArtDmx(const QByteArray &p) {
-    if (p.size() < 19) return false;
+    if (p.size() < 18) return false;
     if (std::memcmp(p.constData(), "Art-Net\0", 8) != 0) return false;
     if (getU16le(p.constData() + 8) != 0x5000) return false;   // 只收 ArtDmx
-    const quint16 protVer = getU16be(p.constData() + 10);
     const quint16 length  = getU16be(p.constData() + 16);
-    if (protVer >= 14) {
-        // 起始码独立: Length 为通道字节数, 偶数 2..512, 包长 = 19 + Length
-        if (length < 2 || length > 512 || (length & 1) != 0) return false;
-        if (p.size() < 19 + int(length)) return false;
-    } else {
-        // ProtVer < 14: 兼容 530B 口径 (512B 数据区含起始码)
-        if (p.size() < 19) return false;
-    }
-    return true;
+    if (length < 2 || length > 512 || (length & 1) != 0) return false;
+    return p.size() == 18 + int(length);
 }
 
 // v2 容器读取器 (协议 = Art-Net, 无端点表 / 无扩展头)

@@ -3055,7 +3055,7 @@ void ArtNetRecorderMainWindow::onNetTestRx(NetTestPage *p) {
             const int len = int((d[16] << 8) | d[17]);   // Art-Net Length 为大端
             if (len <= 0) continue;
             uni = decodeArtDmxUniverse(d);
-            dmx = data.mid(19, qMin(len, 512));   // [18]=起始码, 通道从 [19] 起
+            dmx = data.mid(18, qMin(len, 512));   // 18 字节固定头后直接跟随通道数据 (无起始码)
         } else if (p->type == ProtocolType::Sacn) {
             if (data.size() < 126) continue;
             if (std::memcmp(data.constData() + 4, "ASC-E1.17", 9) != 0) continue;
@@ -4882,9 +4882,8 @@ void ArtNetRecorderMainWindow::onArtToDmxDatagram() {
                          .arg(uni & 0x0F).arg(len).arg(d[12]));
         }
 
-        // [18] 是 DMX 起始码 (0x00), 通道数据从 [19] 开始;
-        // 若从 18 取会把起始码当成通道 1, 全部通道右移 1 位
-        m_brLastDmx = data.mid(19, qMin(len, 512));
+        // 通道数据自 [18] 起: 18 字节固定头后直接跟随 DMX 数据 (无起始码字节)
+        m_brLastDmx = data.mid(18, qMin(len, 512));
         if (m_brLastDmx.size() < 512)
             m_brLastDmx.append(QByteArray(512 - m_brLastDmx.size(), 0));
 
@@ -5177,6 +5176,7 @@ QWidget *ArtNetRecorderMainWindow::buildPageArtToCdc() {
                                "把收到的完整原始包 (Art-Net 头 + Length + 起始码 + 通道数据, 共 19+N 字节) "
                                "原样写入所选 CDC 串口. 串口固定 8N1 (8 数据位 / 1 停止位 / 无校验 / 无流控), "
                                "波特率 9600–921600, 不生成 DMX512 BREAK/MAB; 接收端可自行按 ArtDmx 解析. "
+                               "可配置 UDP 转发 IP/端口把收到的原始包镜像到其它主机或组播组 (IP 留空 = 不转发). "
                                "勾选下方选项可把收到的数据接入「实时输入」页、把写出的数据接入「实时输出」页; "
                                "勾选「同时保存 ArtRec 文件」会把收到的原始包逐包写入 .artrec (帧率可选)."));
     hint->setWordWrap(true);
@@ -5195,6 +5195,13 @@ QWidget *ArtNetRecorderMainWindow::buildPageArtToCdc() {
     m_cdcListenPort = new QSpinBox;
     m_cdcListenPort->setRange(1, 65535);
     m_cdcListenPort->setValue(ArtNet::DEFAULT_PORT);
+
+    m_cdcFwdIp = new QLineEdit;
+    m_cdcFwdIp->setPlaceholderText(tr("留空 = 不转发; 例: 192.168.1.50 / 255.255.255.255 / 239.255.0.0"));
+    m_cdcFwdIp->setFixedWidth(150);
+    m_cdcFwdPort = new QSpinBox;
+    m_cdcFwdPort->setRange(1, 65535);
+    m_cdcFwdPort->setValue(ArtNet::DEFAULT_PORT);
 
     m_cdcPort = new QComboBox; m_cdcPort->setMinimumWidth(210);
     m_cdcBaud = new QComboBox;
@@ -5255,14 +5262,10 @@ QWidget *ArtNetRecorderMainWindow::buildPageArtToCdc() {
     cfg->addWidget(m_cdcBaud, 1, 3);
     cfg->addWidget(fmtHint, 1, 4);
 
-    auto *saveRow = new QHBoxLayout;
-    saveRow->setContentsMargins(0, 0, 0, 0);
-    saveRow->addWidget(m_cdcSaveFile);
-    saveRow->addWidget(m_cdcFilePath, 1);
-    saveRow->addWidget(new QLabel(tr("帧率:")));
-    saveRow->addWidget(m_cdcFps);
-    saveRow->addWidget(btnBrowse);
-    cfg->addLayout(saveRow, 3, 0, 1, 5);
+    cfg->addWidget(new QLabel(tr("UDP 转发 IP:")), 2, 0);
+    cfg->addWidget(m_cdcFwdIp, 2, 1);
+    cfg->addWidget(new QLabel(tr("UDP 转发端口:")), 2, 2);
+    cfg->addWidget(m_cdcFwdPort, 2, 3);
 
     auto *rowBtn = new QHBoxLayout;
     rowBtn->setContentsMargins(0, 0, 0, 0);
@@ -5275,7 +5278,16 @@ QWidget *ArtNetRecorderMainWindow::buildPageArtToCdc() {
     rowBtn->addWidget(m_cdcFeedOut);
     rowBtn->addSpacing(10);
     rowBtn->addWidget(btnRefresh);
-    cfg->addLayout(rowBtn, 2, 0, 1, 5);
+    cfg->addLayout(rowBtn, 3, 0, 1, 5);
+
+    auto *saveRow = new QHBoxLayout;
+    saveRow->setContentsMargins(0, 0, 0, 0);
+    saveRow->addWidget(m_cdcSaveFile);
+    saveRow->addWidget(m_cdcFilePath, 1);
+    saveRow->addWidget(new QLabel(tr("帧率:")));
+    saveRow->addWidget(m_cdcFps);
+    saveRow->addWidget(btnBrowse);
+    cfg->addLayout(saveRow, 4, 0, 1, 5);
     cfg->setColumnStretch(4, 1);
 
     root->addWidget(createCard(tr("转发参数"), cfgBody), 0);
@@ -5304,6 +5316,7 @@ QWidget *ArtNetRecorderMainWindow::buildPageArtToCdc() {
     makeStat(tr("接收 ArtDmx 包"), &m_lblCdcRx,      st, 0, 0);
     makeStat(tr("写入串口包"),     &m_lblCdcTx,      st, 0, 1);
     makeStat(tr("丢弃包"),         &m_lblCdcDropped, st, 0, 2);
+    makeStat(tr("UDP 转发包"),     &m_lblCdcUdpFwd,  st, 0, 3);
     makeStat(tr("写入字节"),       &m_lblCdcBytes,   st, 1, 0);
     makeStat(tr("最近 Universe"),  &m_lblCdcLastUni, st, 1, 1);
     makeStat(tr("已存 ArtRec 包"), &m_lblCdcSaved,   st, 1, 2);
@@ -5364,6 +5377,7 @@ QWidget *ArtNetRecorderMainWindow::buildPageArtToCdc() {
         if (m_lblCdcRx)      m_lblCdcRx->setText(QString::number(m_cdcBridge->packetsReceived()));
         if (m_lblCdcTx)      m_lblCdcTx->setText(QString::number(m_cdcBridge->packetsForwarded()));
         if (m_lblCdcDropped) m_lblCdcDropped->setText(QString::number(m_cdcBridge->packetsDropped()));
+        if (m_lblCdcUdpFwd)  m_lblCdcUdpFwd->setText(QString::number(m_cdcBridge->udpForwarded()));
         if (m_lblCdcBytes)   m_lblCdcBytes->setText(QString::number(m_cdcBridge->bytesForwarded()));
         if (m_lblCdcSaved)
             m_lblCdcSaved->setText(QString::number(m_cdcRecorder ? m_cdcRecorder->packetsWritten() : 0));
@@ -5418,6 +5432,10 @@ void ArtNetRecorderMainWindow::startArtToCdc() {
 
     cfg.listenPort = quint16(m_cdcListenPort ? m_cdcListenPort->value() : ArtNet::DEFAULT_PORT);
     cfg.listenAddress = m_cdcListenIp ? m_cdcListenIp->text().trimmed() : QStringLiteral("0.0.0.0");
+
+    // 可选 UDP 镜像转发: IP 留空 = 不转发
+    cfg.udpForwardAddress = m_cdcFwdIp ? m_cdcFwdIp->text().trimmed() : QString();
+    cfg.udpForwardPort = quint16(m_cdcFwdPort ? m_cdcFwdPort->value() : 0);
 
     m_cdcLastUni = 0;
     m_cdcDropReason.clear();

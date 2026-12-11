@@ -57,7 +57,7 @@ static QList<StorageFrame> makeFrames(int count, int universeCount) {
 
 static QByteArray makeArtDmxPacket(quint16 universe, quint8 seq,
                                    const QByteArray &dmx512) {
-    QByteArray pkt(19 + dmx512.size(), 0);   // 18 头 + 起始码 + 数据
+    QByteArray pkt(18 + dmx512.size(), 0);   // 18 字节头 + 数据 (无起始码)
     std::memcpy(pkt.data(), "Art-Net\0", 8);
     pkt[8] = 0x00; pkt[9] = 0x50;  // ArtDMX opcode
     pkt[10] = 14;
@@ -66,9 +66,8 @@ static QByteArray makeArtDmxPacket(quint16 universe, quint8 seq,
     pkt[15] = char((universe >> 8) & 0xFF);
     pkt[16] = char((dmx512.size() >> 8) & 0xFF);  // Length 大端: 高字节
     pkt[17] = char(dmx512.size() & 0xFF);          // Length 大端: 低字节
-    pkt[18] = 0;                   // DMX 起始码
     if(!dmx512.isEmpty())
-        std::memcpy(pkt.data() + 19, dmx512.constData(), dmx512.size());
+        std::memcpy(pkt.data() + 18, dmx512.constData(), dmx512.size());
     return pkt;
 }
 

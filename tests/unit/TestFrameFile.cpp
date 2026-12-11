@@ -34,17 +34,16 @@ private slots:
 
 private:
     static QByteArray artDmx(quint16 portAddr, quint8 seq, quint8 val) {
-        QByteArray p(19 + 512, '\0');
+        QByteArray p(18 + 512, '\0');
         std::memcpy(p.data(), "Art-Net\0", 8);
         p[8] = 0x00; p[9] = 0x50;          // OpCode 0x5000 (小端)
         p[10] = 0x00; p[11] = 0x0E;        // ProtVer 14 (大端)
         p[12] = char(seq);                  // Sequence (写入时被替换)
-        p[13] = 0x00;                       // SubUni
+        p[13] = 0x00;                       // Physical
         p[14] = char(portAddr & 0xFF);
         p[15] = char((portAddr >> 8) & 0x7F);
         p[16] = 0x02; p[17] = 0x00;        // Length 512 (大端)
-        p[18] = 0x00;                       // Start Code
-        p[19] = char(val);
+        p[18] = char(val);                  // 通道 0 (18 字节头后直接跟随)
         return p;
     }
 
@@ -169,14 +168,14 @@ void TestFrameFile::artNetRawRoundTrip() {
     QCOMPARE(out.at(0).rawPackets.size(), 2);
     QCOMPARE(out.at(0).endpointData.size(), 0);
     // 原始包完整落盘, Sequence 被替换为帧号
-    QCOMPARE(out.at(0).rawPackets.at(0).size(), 531);
+    QCOMPARE(out.at(0).rawPackets.at(0).size(), 530);
     QCOMPARE(quint8(out.at(0).rawPackets.at(0).at(12)), quint8(0));
-    QCOMPARE(quint8(out.at(0).rawPackets.at(0).at(19)), quint8(0));
+    QCOMPARE(quint8(out.at(0).rawPackets.at(0).at(18)), quint8(0));
 
     QCOMPARE(reader->readFrames(3, 1, out), qint64(1));
     QCOMPARE(out.at(0).frameIndex, quint32(3));
     QCOMPARE(quint8(out.at(0).rawPackets.at(0).at(12)), quint8(3));
-    QCOMPARE(quint8(out.at(0).rawPackets.at(1).at(19)), quint8(31));
+    QCOMPARE(quint8(out.at(0).rawPackets.at(1).at(18)), quint8(31));
     QCOMPARE(out.at(0).smpte.frames, quint8(3));
 
     // 最近帧定位
@@ -237,8 +236,8 @@ void TestFrameFile::frameLevelTimecodeKeepsLast() {
 
     QVector<RecordFrame> out;
     QCOMPARE(reader->readFrames(0, 2, out), qint64(2));
-    QCOMPARE(quint8(out.at(0).rawPackets.at(0).at(19)), quint8(2));   // 保留最后一帧
-    QCOMPARE(quint8(out.at(1).rawPackets.at(0).at(19)), quint8(3));
+    QCOMPARE(quint8(out.at(0).rawPackets.at(0).at(18)), quint8(2));   // 保留最后一帧
+    QCOMPARE(quint8(out.at(1).rawPackets.at(0).at(18)), quint8(3));
 }
 
 void TestFrameFile::dmx512RoundTrip() {
@@ -670,8 +669,8 @@ void TestFrameFile::blockPayloadLengthMismatchSkipped() {
     QByteArray raw = readBinary(path);
     const qint64 frameOffset = firstFrameOffset(raw);
     QVERIFY(frameOffset >= 0);
-    QCOMPARE(readLe16(raw, int(frameOffset) + 22), quint16(531));
-    writeLe16(raw, int(frameOffset) + 22, 530);   // AEND 不动, 只让块总长少 1B
+    QCOMPARE(readLe16(raw, int(frameOffset) + 22), quint16(530));
+    writeLe16(raw, int(frameOffset) + 22, 529);   // AEND 不动, 只让块总长少 1B
     QVERIFY(writeBinary(path, raw));
 
     QString error;
